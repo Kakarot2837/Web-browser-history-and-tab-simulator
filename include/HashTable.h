@@ -8,29 +8,6 @@
 
 namespace BrowserDS {
 
-inline std::string extractDomain(const std::string& url) {
-    if (url.empty()) return "unknown";
-    std::string clean = url;
-    size_t proto = clean.find("://");
-    if (proto != std::string::npos) {
-        clean = clean.substr(proto + 3);
-    }
-    size_t slash = clean.find('/');
-    if (slash != std::string::npos) {
-        clean = clean.substr(0, slash);
-    }
-    size_t colon = clean.find(':');
-    if (colon != std::string::npos) {
-        clean = clean.substr(0, colon);
-    }
-    // Remove "www." prefix if present for cleaner domain grouping
-    if (clean.rfind("www.", 0) == 0) {
-        clean = clean.substr(4);
-    }
-    std::transform(clean.begin(), clean.end(), clean.begin(), ::tolower);
-    return clean.empty() ? "local" : clean;
-}
-
 inline std::string inferCategory(const std::string& domain) {
     if (domain.find("google") != std::string::npos || domain.find("bing") != std::string::npos || domain.find("duckduckgo") != std::string::npos)
         return "Search & Portals";

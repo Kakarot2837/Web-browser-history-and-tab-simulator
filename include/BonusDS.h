@@ -277,4 +277,162 @@ public:
     }
 };
 
+// -------------------------------------------------------------
+// 3. TAB TIMER MIN-HEAP (SELF-DESTRUCTING COUNTDOWN TABS)
+// -------------------------------------------------------------
+struct TabTimerEntry {
+    int tabId;
+    std::string persona;
+    std::string title;
+    std::string url;
+    long long expireEpochMs;
+};
+
+class TabTimerMinHeap {
+private:
+    std::vector<TabTimerEntry> heap;
+
+    void heapifyUp(size_t idx) {
+        while (idx > 0) {
+            size_t parent = (idx - 1) / 2;
+            if (heap[idx].expireEpochMs < heap[parent].expireEpochMs) {
+                std::swap(heap[idx], heap[parent]);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    void heapifyDown(size_t idx) {
+        size_t n = heap.size();
+        while (idx < n) {
+            size_t smallest = idx;
+            size_t left = 2 * idx + 1;
+            size_t right = 2 * idx + 2;
+            if (left < n && heap[left].expireEpochMs < heap[smallest].expireEpochMs) {
+                smallest = left;
+            }
+            if (right < n && heap[right].expireEpochMs < heap[smallest].expireEpochMs) {
+                smallest = right;
+            }
+            if (smallest != idx) {
+                std::swap(heap[idx], heap[smallest]);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+public:
+    bool empty() const { return heap.empty(); }
+    size_t size() const { return heap.size(); }
+
+    const TabTimerEntry& peek() const {
+        return heap[0];
+    }
+
+    TabTimerEntry pop() {
+        TabTimerEntry top = heap[0];
+        if (heap.size() == 1) {
+            heap.pop_back();
+        } else {
+            heap[0] = heap.back();
+            heap.pop_back();
+            heapifyDown(0);
+        }
+        return top;
+    }
+
+    void pushOrUpdate(int tabId, const std::string& persona, const std::string& title, const std::string& url, long long expireEpochMs) {
+        for (size_t i = 0; i < heap.size(); ++i) {
+            if (heap[i].tabId == tabId && heap[i].persona == persona) {
+                heap[i].title = title;
+                heap[i].url = url;
+                heap[i].expireEpochMs = expireEpochMs;
+                heapifyUp(i);
+                heapifyDown(i);
+                return;
+            }
+        }
+        heap.push_back({tabId, persona, title, url, expireEpochMs});
+        heapifyUp(heap.size() - 1);
+    }
+
+    bool remove(int tabId, const std::string& persona) {
+        for (size_t i = 0; i < heap.size(); ++i) {
+            if (heap[i].tabId == tabId && heap[i].persona == persona) {
+                if (i == heap.size() - 1) {
+                    heap.pop_back();
+                } else {
+                    heap[i] = heap.back();
+                    heap.pop_back();
+                    heapifyUp(i);
+                    heapifyDown(i);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void clearPersona(const std::string& persona) {
+        std::vector<TabTimerEntry> kept;
+        for (const auto& e : heap) {
+            if (e.persona != persona) kept.push_back(e);
+        }
+        heap = std::move(kept);
+        // Re-heapify bottom-up O(N)
+        for (int i = static_cast<int>(heap.size()) / 2 - 1; i >= 0; --i) {
+            heapifyDown(static_cast<size_t>(i));
+        }
+    }
+
+    std::string toJson() const {
+        long long nowMs = getCurrentEpochMs();
+        std::ostringstream ss;
+        ss << "{"
+           << "\"size\":" << heap.size() << ","
+           << "\"heapArray\":[";
+        for (size_t i = 0; i < heap.size(); ++i) {
+            if (i > 0) ss << ",";
+            const auto& e = heap[i];
+            int remSec = (e.expireEpochMs > nowMs) ? static_cast<int>((e.expireEpochMs - nowMs + 999) / 1000) : 0;
+            size_t left = 2 * i + 1;
+            size_t right = 2 * i + 2;
+            int parent = (i > 0) ? static_cast<int>((i - 1) / 2) : -1;
+            ss << "{"
+               << "\"index\":" << i << ","
+               << "\"tabId\":" << e.tabId << ","
+               << "\"persona\":\"" << escapeJson(e.persona) << "\","
+               << "\"title\":\"" << escapeJson(e.title) << "\","
+               << "\"url\":\"" << escapeJson(e.url) << "\","
+               << "\"expireEpochMs\":" << e.expireEpochMs << ","
+               << "\"remainingSeconds\":" << remSec << ","
+               << "\"parent\":" << parent << ","
+               << "\"leftChild\":" << (left < heap.size() ? static_cast<int>(left) : -1) << ","
+               << "\"rightChild\":" << (right < heap.size() ? static_cast<int>(right) : -1)
+               << "}";
+        }
+        ss << "],\"sortedQueue\":[";
+        TabTimerMinHeap copy = *this;
+        bool first = true;
+        while (!copy.empty()) {
+            auto e = copy.pop();
+            if (!first) ss << ",";
+            first = false;
+            int remSec = (e.expireEpochMs > nowMs) ? static_cast<int>((e.expireEpochMs - nowMs + 999) / 1000) : 0;
+            ss << "{"
+               << "\"tabId\":" << e.tabId << ","
+               << "\"persona\":\"" << escapeJson(e.persona) << "\","
+               << "\"title\":\"" << escapeJson(e.title) << "\","
+               << "\"remainingSeconds\":" << remSec
+               << "}";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+};
+
 } // namespace BrowserDS

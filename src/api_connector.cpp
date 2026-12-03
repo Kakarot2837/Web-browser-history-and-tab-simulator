@@ -12,7 +12,7 @@
 #include <thread>
 #include <chrono>
 #include <memory>
-#include <regex>
+#include <unordered_set>
 
 #include "../include/httplib.h"
 #include "../include/HistoryTree.h"
@@ -21,18 +21,38 @@
 #include "../include/MaxHeap.h"
 #include "../include/TabGraph.h"
 #include "../include/BonusDS.h"
+#include "../include/WorkspaceManager.h"
 
 using namespace BrowserDS;
 
 // -------------------------------------------------------------
 // Lightweight JSON Parsing Helpers (Zero external JSON library)
 // -------------------------------------------------------------
-std::string extractJsonString(const std::string& json, const std::string& key, const std::string& defaultVal = "") {
+size_t findJsonKeyPos(const std::string& json, const std::string& key) {
     std::string needle = "\"" + key + "\"";
-    size_t pos = json.find(needle);
+    bool inString = false;
+    for (size_t i = 0; i < json.length(); ++i) {
+        if (json[i] == '"' && (i == 0 || json[i - 1] != '\\')) {
+            if (!inString && json.compare(i, needle.length(), needle) == 0) {
+                size_t after = i + needle.length();
+                while (after < json.length() && (json[after] == ' ' || json[after] == '\t' || json[after] == '\r' || json[after] == '\n')) {
+                    after++;
+                }
+                if (after < json.length() && json[after] == ':') {
+                    return i;
+                }
+            }
+            inString = !inString;
+        }
+    }
+    return std::string::npos;
+}
+
+std::string extractJsonString(const std::string& json, const std::string& key, const std::string& defaultVal = "") {
+    size_t pos = findJsonKeyPos(json, key);
     if (pos == std::string::npos) return defaultVal;
 
-    pos += needle.length();
+    pos += key.length() + 2;
     while (pos < json.length() && (json[pos] == ' ' || json[pos] == ':' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) {
         pos++;
     }
@@ -44,7 +64,11 @@ std::string extractJsonString(const std::string& json, const std::string& key, c
         std::string val;
         while (pos < json.length()) {
             if (json[pos] == '\\' && pos + 1 < json.length()) {
-                val += json[pos + 1];
+                char nxt = json[pos + 1];
+                if (nxt == 'n') val += '\n';
+                else if (nxt == 'r') val += '\r';
+                else if (nxt == 't') val += '\t';
+                else val += nxt;
                 pos += 2;
             } else if (json[pos] == '"') {
                 break;
@@ -137,7 +161,7 @@ public:
 
     bool add(const std::string& url, const std::string& title, const std::string& folder = "Bookmarks Bar") {
         for (const auto& b : bookmarks) {
-            if (b.url == url) return false; // already bookmarked
+            if (b.url == url) return false;
         }
         Bookmark b;
         b.id = nextId++;
@@ -194,16 +218,108 @@ public:
 struct AppState {
     std::mutex mtx;
     HistoryTree historyTree;
-    TabList tabList;
+
+    // Dual Doubly Linked Lists for 1-Click Persona Flip
+    TabList studyTabs;
+    TabList chillTabs;
+    TabList* activeTabList;
+    std::string activePersona;
+
     HashTable domainIndex;
     MaxHeap topSitesHeap;
     TabGraph tabGraph;
     Trie autocompleteTrie;
     DownloadQueue downloadQueue;
+    TabTimerMinHeap tabTimerHeap;
     BookmarkManager bookmarkManager;
+    WorkspaceManager workspaceManager;
 
-    AppState() : bookmarkManager("data/bookmarks.txt") {
+    // Focus Shield (O(1) Hash Table Blocklist + Timer)
+    std::unordered_set<std::string> focusBlocklist;
+    long long focusEndEpochMs;
+    std::string lastProductiveUrl;
+    std::string lastProductiveTitle;
+
+    AppState()
+        : studyTabs("https://www.wikipedia.org", "Wikipedia, the free encyclopedia"),
+          chillTabs("https://www.youtube.com/embed/RBSGKlAvoiM", "DSA Course - YouTube"),
+          activeTabList(&studyTabs),
+          activePersona("study"),
+          bookmarkManager("data/bookmarks.txt"),
+          workspaceManager("data/workspaces"),
+          focusEndEpochMs(0),
+          lastProductiveUrl("https://en.wikipedia.org/wiki/Data_structure"),
+          lastProductiveTitle("Data structure - Wikipedia") {
+        focusBlocklist = {
+            "youtube.com", "youtu.be", "reddit.com", "instagram.com",
+            "x.com", "twitter.com", "facebook.com", "netflix.com", "twitch.tv"
+        };
         init();
+    }
+
+    bool isFocusActive() const {
+        return focusEndEpochMs > getCurrentEpochMs();
+    }
+
+    bool isFocusBlocked(const std::string& url) const {
+        if (url.empty() || url == "about:blank") return false;
+        std::string dom = extractDomain(url);
+        if (focusBlocklist.find(dom) != focusBlocklist.end()) return true;
+        // Also check parent domain (e.g. m.youtube.com -> youtube.com)
+        size_t dot = dom.find('.');
+        while (dot != std::string::npos) {
+            std::string sub = dom.substr(dot + 1);
+            if (focusBlocklist.find(sub) != focusBlocklist.end()) return true;
+            dot = dom.find('.', dot + 1);
+        }
+        return false;
+    }
+
+    std::string focusStateJson() const {
+        long long nowMs = getCurrentEpochMs();
+        bool active = (focusEndEpochMs > nowMs);
+        int remSec = active ? static_cast<int>((focusEndEpochMs - nowMs + 999) / 1000) : 0;
+
+        std::ostringstream ss;
+        ss << "{"
+           << "\"active\":" << (active ? "true" : "false") << ","
+           << "\"remainingSeconds\":" << remSec << ","
+           << "\"blockedDomainsCount\":" << focusBlocklist.size() << ","
+           << "\"lastProductiveUrl\":\"" << escapeJson(lastProductiveUrl) << "\","
+           << "\"lastProductiveTitle\":\"" << escapeJson(lastProductiveTitle) << "\","
+           << "\"blockedDomains\":[";
+        bool first = true;
+        for (const auto& d : focusBlocklist) {
+            if (!first) ss << ",";
+            first = false;
+            ss << "\"" << escapeJson(d) << "\"";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+
+    std::string personaStateJson() const {
+        std::ostringstream ss;
+        ss << "{"
+           << "\"active\":\"" << escapeJson(activePersona) << "\","
+           << "\"studyCount\":" << studyTabs.getTabCount() << ","
+           << "\"chillCount\":" << chillTabs.getTabCount() << ","
+           << "\"studyClosedCount\":" << studyTabs.getClosedCount() << ","
+           << "\"chillClosedCount\":" << chillTabs.getClosedCount()
+           << "}";
+        return ss.str();
+    }
+
+    std::string historySummaryJson() const {
+        std::ostringstream ss;
+        ss << "{"
+           << "\"tree\":" << historyTree.toTreeJson() << ","
+           << "\"dfs\":" << historyTree.toDfsJson() << ","
+           << "\"lastVisitedId\":" << historyTree.getLastVisitedId() << ","
+           << "\"canGoBack\":" << (historyTree.canGoBack() ? "true" : "false") << ","
+           << "\"canGoForward\":" << (historyTree.canGoForward() ? "true" : "false")
+           << "}";
+        return ss.str();
     }
 
     void init() {
@@ -223,6 +339,10 @@ struct AppState {
             if (!prevUrl.empty()) {
                 tabGraph.recordNavigation(prevUrl, visit->url);
             }
+            if (visit->url != "about:blank" && !isFocusBlocked(visit->url)) {
+                lastProductiveUrl = visit->url;
+                lastProductiveTitle = visit->title;
+            }
             prevUrl = visit->url;
         }
 
@@ -235,12 +355,12 @@ struct AppState {
             {"https://en.wikipedia.org/wiki/Binary_heap", "Binary Heap - Wikipedia"},
             {"https://en.wikipedia.org/wiki/Graph_theory", "Graph Theory - Wikipedia"},
             {"https://en.wikipedia.org/wiki/Hash_table", "Hash Table - Wikipedia"},
+            {"https://www.bing.com", "Bing Search Engine"},
+            {"https://example.com", "Example Domain"},
+            {"https://www.youtube.com/embed/RBSGKlAvoiM", "DSA Course - YouTube"},
             {"https://github.com", "GitHub: Where the world builds software"},
-            {"https://github.com/trending", "GitHub Trending Repositories"},
             {"https://stackoverflow.com", "Stack Overflow - Developer Community"},
             {"https://news.ycombinator.com", "Hacker News"},
-            {"https://www.google.com", "Google Search Engine"},
-            {"https://archive.org", "Internet Archive: Digital Library"},
             {"https://developer.mozilla.org", "MDN Web Docs"}
         };
 
@@ -255,12 +375,17 @@ struct AppState {
         downloadQueue.enqueue("react-v18.2.0.zip", "https://github.com/facebook/react/archive/refs/tags/v18.2.0.zip", 14680064);
     }
 
-    void handleNavigation(int tabId, const std::string& url, const std::string& title) {
-        TabNode* tab = tabList.findTab(tabId);
+    void handleNavigation(int tabId, const std::string& url, const std::string& title, bool isIncognito = false) {
+        TabNode* tab = activeTabList->findTab(tabId);
         std::string oldUrl = tab ? tab->url : "";
 
-        // Update tab
-        tabList.updateActiveUrl(url, title);
+        // Always update the active tab in RAM
+        activeTabList->updateTabUrl(tabId, url, title);
+
+        // True Incognito Mode: Zero logging to disk or data structures
+        if (isIncognito) {
+            return;
+        }
 
         // Update History Tree & Persist
         int parentId = historyTree.getLastVisitedId();
@@ -284,6 +409,12 @@ struct AppState {
         autocompleteTrie.insert(extractDomain(url), url, title, 3);
         autocompleteTrie.insert(title, url, title, 2);
         autocompleteTrie.insert(url, url, title, 1);
+
+        // Track last productive page for Focus Shield jump-back
+        if (url != "about:blank" && !isFocusBlocked(url)) {
+            lastProductiveUrl = url;
+            lastProductiveTitle = title.empty() ? url : title;
+        }
     }
 };
 
@@ -293,22 +424,19 @@ AppState g_app;
 // Main Server & Endpoints
 // -------------------------------------------------------------
 int main() {
-    // Set console UTF-8 on Windows
     SetConsoleOutputCP(CP_UTF8);
     std::cout << "========================================================\n";
-    std::cout << "  C++17 Web Browser Simulator & Live DS Visualizer     \n";
+    std::cout << "  AeroBrowser C++17 Engine & Live DS Visualizer        \n";
     std::cout << "  Port: 8080 | Serving ./public                        \n";
     std::cout << "========================================================\n";
 
     httplib::Server svr;
 
-    // Static files mount
     bool mountOk = svr.set_mount_point("/", "./public");
     if (!mountOk) {
-        std::cerr << "[Warning] Could not mount ./public directly. Creating public directory fallback." << std::endl;
+        std::cerr << "[Warning] Could not mount ./public directly." << std::endl;
     }
 
-    // Explicit Root Route to serve index.html
     svr.Get("/", [](const httplib::Request&, httplib::Response& res) {
         std::ifstream f("public/index.html");
         if (f.is_open()) {
@@ -321,7 +449,6 @@ int main() {
         }
     });
 
-    // CORS & Common Headers Middleware
     svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -334,58 +461,74 @@ int main() {
     });
 
     // ---------------------------------------------------------
-    // Tab APIs
+    // Tab APIs (Operating on active Persona DLL)
     // ---------------------------------------------------------
     svr.Get("/api/tabs", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
-        res.set_content(g_app.tabList.toJson(), "application/json");
+        res.set_content(g_app.activeTabList->toJson(), "application/json");
     });
 
     svr.Post("/api/tabs/new", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
-        std::string url = extractJsonString(req.body, "url", "https://www.wikipedia.org");
+        std::string url = extractJsonString(req.body, "url", "about:blank");
         std::string title = extractJsonString(req.body, "title", "New Tab");
         bool isPinned = extractJsonBool(req.body, "isPinned", false);
+        bool isIncognito = extractJsonBool(req.body, "isIncognito", false);
 
-        TabNode* tab = g_app.tabList.createTab(url, title, isPinned);
-        if (url != "about:blank") {
-            g_app.handleNavigation(tab->id, url, title);
+        if (url != "about:blank" && g_app.isFocusActive() && g_app.isFocusBlocked(url)) {
+            TabNode* tab = g_app.activeTabList->createTab("about:blank", "New Tab", isPinned);
+            (void)tab;
+            std::ostringstream ss;
+            ss << "{"
+               << "\"blockedByFocus\":true,"
+               << "\"blockedDomain\":\"" << escapeJson(extractDomain(url)) << "\","
+               << "\"focusState\":" << g_app.focusStateJson() << ","
+               << "\"tabs\":" << g_app.activeTabList->toJson()
+               << "}";
+            res.set_content(ss.str(), "application/json");
+            return;
         }
-        res.set_content(g_app.tabList.toJson(), "application/json");
+
+        TabNode* tab = g_app.activeTabList->createTab(url, title, isPinned);
+        if (url != "about:blank") {
+            g_app.handleNavigation(tab->id, url, title, isIncognito);
+        }
+        res.set_content(g_app.activeTabList->toJson(), "application/json");
     });
 
     svr.Post("/api/tabs/close", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int id = extractJsonInt(req.body, "id", -1);
-        bool ok = g_app.tabList.closeTab(id);
+        g_app.tabTimerHeap.remove(id, g_app.activePersona);
+        bool ok = g_app.activeTabList->closeTab(id);
         std::ostringstream ss;
-        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.tabList.toJson() << "}";
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.activeTabList->toJson() << "}";
         res.set_content(ss.str(), "application/json");
     });
 
     svr.Post("/api/tabs/restore", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
-        bool ok = g_app.tabList.restoreTab();
+        bool ok = g_app.activeTabList->restoreTab();
         std::ostringstream ss;
-        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.tabList.toJson() << "}";
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.activeTabList->toJson() << "}";
         res.set_content(ss.str(), "application/json");
     });
 
     svr.Post("/api/tabs/switch", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int id = extractJsonInt(req.body, "id", -1);
-        bool ok = g_app.tabList.switchTab(id);
+        bool ok = g_app.activeTabList->switchTab(id);
         std::ostringstream ss;
-        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.tabList.toJson() << "}";
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.activeTabList->toJson() << "}";
         res.set_content(ss.str(), "application/json");
     });
 
     svr.Post("/api/tabs/pin", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int id = extractJsonInt(req.body, "id", -1);
-        bool ok = g_app.tabList.togglePin(id);
+        bool ok = g_app.activeTabList->togglePin(id);
         std::ostringstream ss;
-        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.tabList.toJson() << "}";
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.activeTabList->toJson() << "}";
         res.set_content(ss.str(), "application/json");
     });
 
@@ -393,9 +536,9 @@ int main() {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int id = extractJsonInt(req.body, "id", -1);
         std::string dir = extractJsonString(req.body, "direction", "right");
-        bool ok = g_app.tabList.moveTab(id, dir);
+        bool ok = g_app.activeTabList->moveTab(id, dir);
         std::ostringstream ss;
-        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.tabList.toJson() << "}";
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.activeTabList->toJson() << "}";
         res.set_content(ss.str(), "application/json");
     });
 
@@ -403,9 +546,43 @@ int main() {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int id = extractJsonInt(req.body, "id", -1);
         int zoom = extractJsonInt(req.body, "zoom", 100);
-        bool ok = g_app.tabList.setZoom(id, zoom);
+        bool ok = g_app.activeTabList->setZoom(id, zoom);
         std::ostringstream ss;
-        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.tabList.toJson() << "}";
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"tabState\":" << g_app.activeTabList->toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // Feature 1: Self-Destructing Countdown Tabs (Min-Heap)
+    svr.Post("/api/tabs/timer", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int id = extractJsonInt(req.body, "id", -1);
+        int seconds = extractJsonInt(req.body, "seconds", 0);
+
+        if (id == -1 && g_app.activeTabList->getActiveTab()) {
+            id = g_app.activeTabList->getActiveTab()->id;
+        }
+        TabNode* tab = g_app.activeTabList->findTab(id);
+        if (!tab) {
+            res.status = 404;
+            res.set_content("{\"success\":false,\"error\":\"Tab not found\"}", "application/json");
+            return;
+        }
+
+        if (seconds <= 0) {
+            tab->expireEpochMs = 0;
+            g_app.tabTimerHeap.remove(id, g_app.activePersona);
+        } else {
+            long long expireMs = getCurrentEpochMs() + static_cast<long long>(seconds) * 1000LL;
+            tab->expireEpochMs = expireMs;
+            g_app.tabTimerHeap.pushOrUpdate(id, g_app.activePersona, tab->title, tab->url, expireMs);
+        }
+
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":true,"
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"timerHeap\":" << g_app.tabTimerHeap.toJson()
+           << "}";
         res.set_content(ss.str(), "application/json");
     });
 
@@ -414,6 +591,7 @@ int main() {
         int id = extractJsonInt(req.body, "id", -1);
         std::string url = extractJsonString(req.body, "url", "");
         std::string title = extractJsonString(req.body, "title", "");
+        bool isIncognito = extractJsonBool(req.body, "isIncognito", false);
 
         if (url.empty()) {
             res.status = 400;
@@ -421,22 +599,40 @@ int main() {
             return;
         }
 
-        if (id == -1 && g_app.tabList.getActiveTab()) {
-            id = g_app.tabList.getActiveTab()->id;
+        if (id == -1 && g_app.activeTabList->getActiveTab()) {
+            id = g_app.activeTabList->getActiveTab()->id;
         }
 
-        g_app.handleNavigation(id, url, title);
+        // Feature 4: Focus Shield O(1) Blocklist Check
+        if (g_app.isFocusActive() && g_app.isFocusBlocked(url)) {
+            std::ostringstream ss;
+            ss << "{"
+               << "\"success\":false,"
+               << "\"blockedByFocus\":true,"
+               << "\"blockedDomain\":\"" << escapeJson(extractDomain(url)) << "\","
+               << "\"focusState\":" << g_app.focusStateJson() << ","
+               << "\"tabState\":" << g_app.activeTabList->toJson()
+               << "}";
+            res.set_content(ss.str(), "application/json");
+            return;
+        }
+
+        g_app.handleNavigation(id, url, title, isIncognito);
 
         std::ostringstream ss;
         ss << "{"
            << "\"success\":true,"
-           << "\"tabState\":" << g_app.tabList.toJson()
+           << "\"blockedByFocus\":false,"
+           << "\"isIncognito\":" << (isIncognito ? "true" : "false") << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"focusState\":" << g_app.focusStateJson() << ","
+           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
 
     // ---------------------------------------------------------
-    // History & Tree APIs
+    // History & Tree APIs (Back / Forward / Jump / Teleport)
     // ---------------------------------------------------------
     svr.Get("/api/history", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
@@ -444,7 +640,88 @@ int main() {
         ss << "{"
            << "\"tree\":" << g_app.historyTree.toTreeJson() << ","
            << "\"dfsTraversal\":" << g_app.historyTree.toDfsJson() << ","
-           << "\"lastVisitedId\":" << g_app.historyTree.getLastVisitedId()
+           << "\"lastVisitedId\":" << g_app.historyTree.getLastVisitedId() << ","
+           << "\"canGoBack\":" << (g_app.historyTree.canGoBack() ? "true" : "false") << ","
+           << "\"canGoForward\":" << (g_app.historyTree.canGoForward() ? "true" : "false") << ","
+           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/history/back", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int tabId = extractJsonInt(req.body, "id", -1);
+        auto node = g_app.historyTree.goBack();
+        if (node) {
+            std::string title = (node->id == 0) ? "New Tab" : node->title;
+            g_app.activeTabList->updateTabUrl(tabId, node->url, title);
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":" << (node ? "true" : "false") << ","
+           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"history\":" << g_app.historySummaryJson() << ","
+           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/history/forward", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int tabId = extractJsonInt(req.body, "id", -1);
+        auto node = g_app.historyTree.goForward();
+        if (node) {
+            g_app.activeTabList->updateTabUrl(tabId, node->url, node->title);
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":" << (node ? "true" : "false") << ","
+           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"history\":" << g_app.historySummaryJson() << ","
+           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // Feature 2: Time-Travel Rewind Jump
+    svr.Post("/api/history/jump", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int nodeId = extractJsonInt(req.body, "nodeId", -1);
+        int tabId = extractJsonInt(req.body, "tabId", -1);
+        auto node = g_app.historyTree.jumpToNode(nodeId);
+        if (node) {
+            std::string title = (node->id == 0) ? "New Tab" : node->title;
+            g_app.activeTabList->updateTabUrl(tabId, node->url, title);
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":" << (node ? "true" : "false") << ","
+           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"history\":" << g_app.historySummaryJson() << ","
+           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // Feature 6: Teleport Back to Start of Rabbit Hole
+    svr.Post("/api/history/teleport-start", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int tabId = extractJsonInt(req.body, "tabId", -1);
+        auto node = g_app.historyTree.teleportToStart();
+        if (node) {
+            std::string title = (node->id == 0) ? "New Tab" : node->title;
+            g_app.activeTabList->updateTabUrl(tabId, node->url, title);
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":" << (node ? "true" : "false") << ","
+           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"history\":" << g_app.historySummaryJson() << ","
+           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
@@ -457,6 +734,106 @@ int main() {
         g_app.topSitesHeap.clear();
         g_app.tabGraph.clear();
         res.set_content("{\"success\":true}", "application/json");
+    });
+
+    // ---------------------------------------------------------
+    // Feature 3: 1-Click Persona Flip (Dual DLL O(1) Swap)
+    // ---------------------------------------------------------
+    svr.Post("/api/persona/flip", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        if (g_app.activePersona == "study") {
+            g_app.activePersona = "chill";
+            g_app.activeTabList = &g_app.chillTabs;
+        } else {
+            g_app.activePersona = "study";
+            g_app.activeTabList = &g_app.studyTabs;
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":true,"
+           << "\"persona\":\"" << escapeJson(g_app.activePersona) << "\","
+           << "\"personaState\":" << g_app.personaStateJson() << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // ---------------------------------------------------------
+    // Feature 4: Focus Shield (O(1) Blocklist + Timer)
+    // ---------------------------------------------------------
+    svr.Post("/api/focus/set", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        bool enabled = extractJsonBool(req.body, "enabled", false);
+        int minutes = extractJsonInt(req.body, "minutes", 15);
+        if (enabled) {
+            if (minutes <= 0) minutes = 15;
+            g_app.focusEndEpochMs = getCurrentEpochMs() + static_cast<long long>(minutes) * 60000LL;
+        } else {
+            g_app.focusEndEpochMs = 0;
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":true,"
+           << "\"focusState\":" << g_app.focusStateJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // ---------------------------------------------------------
+    // Feature 5: Freeze & Switch Workspaces
+    // ---------------------------------------------------------
+    svr.Get("/api/workspaces", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        res.set_content(g_app.workspaceManager.toJson(), "application/json");
+    });
+
+    svr.Post("/api/workspaces/freeze", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string name = extractJsonString(req.body, "name", "");
+        bool clearAfterSave = extractJsonBool(req.body, "clearAfterSave", true);
+        bool ok = g_app.workspaceManager.freezeWorkspace(name, clearAfterSave, *g_app.activeTabList, g_app.historyTree);
+        if (ok && clearAfterSave) {
+            g_app.tabTimerHeap.clearPersona(g_app.activePersona);
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":" << (ok ? "true" : "false") << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"workspaces\":" << g_app.workspaceManager.toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/workspaces/load", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string name = extractJsonString(req.body, "name", "");
+        bool ok = g_app.workspaceManager.loadWorkspace(
+            name, *g_app.activeTabList, g_app.historyTree,
+            g_app.domainIndex, g_app.topSitesHeap, g_app.tabGraph, g_app.autocompleteTrie
+        );
+        if (ok) {
+            g_app.tabTimerHeap.clearPersona(g_app.activePersona);
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":" << (ok ? "true" : "false") << ","
+           << "\"tabState\":" << g_app.activeTabList->toJson() << ","
+           << "\"history\":" << g_app.historySummaryJson() << ","
+           << "\"workspaces\":" << g_app.workspaceManager.toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/workspaces/delete", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string name = extractJsonString(req.body, "name", "");
+        bool ok = g_app.workspaceManager.deleteWorkspace(name);
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":" << (ok ? "true" : "false") << ","
+           << "\"workspaces\":" << g_app.workspaceManager.toJson()
+           << "}";
+        res.set_content(ss.str(), "application/json");
     });
 
     // ---------------------------------------------------------
@@ -613,14 +990,19 @@ int main() {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         std::ostringstream ss;
         ss << "{"
-           << "\"tabs\":" << g_app.tabList.toJson() << ","
-           << "\"history\":" << "{\"tree\":" << g_app.historyTree.toTreeJson() << ",\"dfs\":" << g_app.historyTree.toDfsJson() << "},"
+           << "\"tabs\":" << g_app.activeTabList->toJson() << ","
+           << "\"history\":" << g_app.historySummaryJson() << ","
            << "\"hashTable\":" << g_app.domainIndex.toJson(true) << ","
            << "\"maxHeap\":" << g_app.topSitesHeap.toJson(10) << ","
            << "\"graph\":" << g_app.tabGraph.toJson() << ","
            << "\"trie\":" << g_app.autocompleteTrie.toJson() << ","
            << "\"downloads\":" << g_app.downloadQueue.toJson() << ","
-           << "\"bookmarks\":" << g_app.bookmarkManager.toJson()
+           << "\"bookmarks\":" << g_app.bookmarkManager.toJson() << ","
+           << "\"timerHeap\":" << g_app.tabTimerHeap.toJson() << ","
+           << "\"persona\":" << g_app.personaStateJson() << ","
+           << "\"focusState\":" << g_app.focusStateJson() << ","
+           << "\"workspaces\":" << g_app.workspaceManager.toJson() << ","
+           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
@@ -638,8 +1020,12 @@ int main() {
 
         std::string dom = extractDomain(targetUrl);
         std::string cat = inferCategory(dom);
+        size_t bucketIdx = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_app.mtx);
+            bucketIdx = g_app.domainIndex.hashFunction(dom);
+        }
 
-        // Build a rich, gorgeous, live-feeling reader page if iframe direct load fails
         std::ostringstream html;
         html << "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
              << "<title>" << escapeJson(dom) << " - Live Web Preview</title>"
@@ -676,7 +1062,7 @@ int main() {
              << "      </div>"
              << "      <div class='bg-slate-900/80 p-4 rounded-xl border border-slate-800'>"
              << "        <div class='text-xs text-slate-400 uppercase font-semibold'>Hash Table Bucket</div>"
-             << "        <div class='text-lg font-bold text-indigo-400 mt-1'>Index #" << (g_app.domainIndex.hashFunction(dom)) << "</div>"
+             << "        <div class='text-lg font-bold text-indigo-400 mt-1'>Index #" << bucketIdx << "</div>"
              << "      </div>"
              << "      <div class='bg-slate-900/80 p-4 rounded-xl border border-slate-800'>"
              << "        <div class='text-xs text-slate-400 uppercase font-semibold'>Category</div>"
@@ -706,22 +1092,29 @@ int main() {
     });
 
     // ---------------------------------------------------------
-    // Background Thread for FCFS Download Queue Progress Ticks
+    // Background Thread: FCFS Download Ticks + Min-Heap Countdown Tabs
     // ---------------------------------------------------------
-    std::thread downloadThread([]() {
+    std::thread backgroundWorker([]() {
         while (true) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             {
                 std::lock_guard<std::mutex> lock(g_app.mtx);
                 g_app.downloadQueue.tick(0.5);
+
+                long long nowMs = getCurrentEpochMs();
+                while (!g_app.tabTimerHeap.empty() && g_app.tabTimerHeap.peek().expireEpochMs <= nowMs) {
+                    TabTimerEntry top = g_app.tabTimerHeap.pop();
+                    TabList* targetList = (top.persona == "chill") ? &g_app.chillTabs : &g_app.studyTabs;
+                    TabNode* tab = targetList->findTab(top.tabId);
+                    if (tab && tab->expireEpochMs == top.expireEpochMs) {
+                        targetList->closeTab(top.tabId);
+                    }
+                }
             }
         }
     });
-    downloadThread.detach();
+    backgroundWorker.detach();
 
-    // ---------------------------------------------------------
-    // Start listening on 0.0.0.0:8080
-    // ---------------------------------------------------------
     std::cout << "[Server] Listening on http://localhost:8080 ...\n";
     svr.listen("0.0.0.0", 8080);
 

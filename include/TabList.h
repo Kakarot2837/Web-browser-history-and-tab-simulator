@@ -15,15 +15,15 @@ struct TabNode {
     std::string favicon;
     bool isPinned;
     int zoom; // 100 default
+    long long expireEpochMs; // 0 if no countdown timer
     std::string createdAt;
     TabNode* prev;
     TabNode* next;
 
-    TabNode(int id, const std::string& url, const std::string& title, bool isPinned = false)
-        : id(id), url(url), title(title), isPinned(isPinned), zoom(100),
-          createdAt(getCurrentIsoTime()), prev(nullptr), next(nullptr) {
-        // Derive favicon or placeholder
-        favicon = "https://www.google.com/s2/favicons?domain=" + url + "&sz=32";
+    TabNode(int id, const std::string& url, const std::string& title, bool isPinned = false, int zoom = 100)
+        : id(id), url(url), title(title), isPinned(isPinned), zoom(zoom),
+          expireEpochMs(0), createdAt(getCurrentIsoTime()), prev(nullptr), next(nullptr) {
+        favicon = "https://www.google.com/s2/favicons?domain=" + extractDomain(url) + "&sz=32";
     }
 };
 
@@ -36,6 +36,14 @@ struct TabSnapshot {
     std::string closedAt;
 };
 
+struct SavedTabRecord {
+    int id;
+    std::string url;
+    std::string title;
+    bool isPinned;
+    int zoom;
+};
+
 class TabList {
 private:
     TabNode* head;
@@ -46,16 +54,17 @@ private:
     std::vector<TabSnapshot> closedTabStack; // LIFO Stack
 
 public:
-    TabList() : head(nullptr), tail(nullptr), activeTab(nullptr), tabCount(0), nextTabId(1) {
-        // Start with one default tab
-        createTab("https://www.wikipedia.org", "Wikipedia, the free encyclopedia");
+    TabList(const std::string& initialUrl = "https://www.wikipedia.org",
+            const std::string& initialTitle = "Wikipedia, the free encyclopedia")
+        : head(nullptr), tail(nullptr), activeTab(nullptr), tabCount(0), nextTabId(1) {
+        createTab(initialUrl, initialTitle);
     }
 
     ~TabList() {
         clear();
     }
 
-    void clear() {
+    void clear(bool resetNextId = false) {
         TabNode* curr = head;
         while (curr) {
             TabNode* tmp = curr->next;
@@ -67,6 +76,9 @@ public:
         activeTab = nullptr;
         tabCount = 0;
         closedTabStack.clear();
+        if (resetNextId) {
+            nextTabId = 1;
+        }
     }
 
     TabNode* createTab(const std::string& url = "about:blank", const std::string& title = "New Tab", bool isPinned = false) {
@@ -77,7 +89,6 @@ public:
             head = node;
             tail = node;
         } else {
-            // Append at tail (or after pinned tabs if desired)
             tail->next = node;
             node->prev = tail;
             tail = node;
@@ -161,7 +172,14 @@ public:
         TabSnapshot snap = closedTabStack.back();
         closedTabStack.pop_back();
 
-        TabNode* node = new TabNode(snap.id, snap.url, snap.title, snap.isPinned);
+        int id = snap.id;
+        if (findTab(id)) {
+            id = nextTabId++;
+        } else if (id >= nextTabId) {
+            nextTabId = id + 1;
+        }
+
+        TabNode* node = new TabNode(id, snap.url, snap.title, snap.isPinned);
         node->favicon = snap.favicon;
 
         if (!head) {
@@ -182,14 +200,11 @@ public:
         if (!node) return false;
         node->isPinned = !node->isPinned;
 
-        // If pinned, move towards front
         if (node->isPinned && node != head) {
-            // Unlink
             if (node->prev) node->prev->next = node->next;
             if (node->next) node->next->prev = node->prev;
             if (node == tail) tail = node->prev;
 
-            // Find last pinned tab from head
             TabNode* curr = head;
             TabNode* lastPinned = nullptr;
             while (curr) {
@@ -198,13 +213,11 @@ public:
             }
 
             if (!lastPinned) {
-                // Insert at head
                 node->prev = nullptr;
                 node->next = head;
                 head->prev = node;
                 head = node;
             } else {
-                // Insert after lastPinned
                 node->next = lastPinned->next;
                 node->prev = lastPinned;
                 if (lastPinned->next) {
@@ -264,7 +277,24 @@ public:
         if (!activeTab) return false;
         activeTab->url = url;
         activeTab->title = title.empty() ? url : title;
-        activeTab->favicon = "https://www.google.com/s2/favicons?domain=" + url + "&sz=32";
+        activeTab->favicon = "https://www.google.com/s2/favicons?domain=" + extractDomain(url) + "&sz=32";
+        return true;
+    }
+
+    bool updateTabUrl(int id, const std::string& url, const std::string& title) {
+        TabNode* target = (id >= 0) ? findTab(id) : activeTab;
+        if (!target) target = activeTab;
+        if (!target) return false;
+        target->url = url;
+        target->title = title.empty() ? url : title;
+        target->favicon = "https://www.google.com/s2/favicons?domain=" + extractDomain(url) + "&sz=32";
+        return true;
+    }
+
+    bool setTabTimer(int id, long long expireMs) {
+        TabNode* node = findTab(id);
+        if (!node) return false;
+        node->expireEpochMs = expireMs;
         return true;
     }
 
@@ -287,7 +317,47 @@ public:
         return static_cast<int>(closedTabStack.size());
     }
 
+    std::vector<SavedTabRecord> exportTabs() const {
+        std::vector<SavedTabRecord> records;
+        TabNode* curr = head;
+        while (curr) {
+            records.push_back({curr->id, curr->url, curr->title, curr->isPinned, curr->zoom});
+            curr = curr->next;
+        }
+        return records;
+    }
+
+    void rebuildFromRecords(const std::vector<SavedTabRecord>& records, int savedActiveTabId) {
+        clear(true);
+        if (records.empty()) {
+            createTab("about:blank", "New Tab");
+            return;
+        }
+
+        int maxId = 0;
+        TabNode* restoredActive = nullptr;
+        for (const auto& rec : records) {
+            if (rec.id > maxId) maxId = rec.id;
+            TabNode* node = new TabNode(rec.id, rec.url, rec.title, rec.isPinned, rec.zoom);
+            if (!head) {
+                head = node;
+                tail = node;
+            } else {
+                tail->next = node;
+                node->prev = tail;
+                tail = node;
+            }
+            tabCount++;
+            if (rec.id == savedActiveTabId) {
+                restoredActive = node;
+            }
+        }
+        nextTabId = maxId + 1;
+        activeTab = restoredActive ? restoredActive : head;
+    }
+
     std::string toJson() const {
+        long long nowMs = getCurrentEpochMs();
         std::ostringstream ss;
         ss << "{"
            << "\"count\":" << tabCount << ","
@@ -300,6 +370,10 @@ public:
         while (curr) {
             if (!first) ss << ",";
             first = false;
+            int remainingSec = 0;
+            if (curr->expireEpochMs > nowMs) {
+                remainingSec = static_cast<int>((curr->expireEpochMs - nowMs + 999) / 1000);
+            }
             ss << "{"
                << "\"id\":" << curr->id << ","
                << "\"url\":\"" << escapeJson(curr->url) << "\","
@@ -308,6 +382,8 @@ public:
                << "\"isPinned\":" << (curr->isPinned ? "true" : "false") << ","
                << "\"isActive\":" << ((activeTab && activeTab->id == curr->id) ? "true" : "false") << ","
                << "\"zoom\":" << curr->zoom << ","
+               << "\"remainingSeconds\":" << remainingSec << ","
+               << "\"expireEpochMs\":" << curr->expireEpochMs << ","
                << "\"prevId\":" << (curr->prev ? curr->prev->id : -1) << ","
                << "\"nextId\":" << (curr->next ? curr->next->id : -1) << ","
                << "\"index\":" << idx++
