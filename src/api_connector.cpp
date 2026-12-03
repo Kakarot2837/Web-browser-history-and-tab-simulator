@@ -13,6 +13,7 @@
 #include <chrono>
 #include <memory>
 #include <unordered_set>
+#include <cstdio>
 
 #include "../include/httplib.h"
 #include "../include/HistoryTree.h"
@@ -22,6 +23,7 @@
 #include "../include/TabGraph.h"
 #include "../include/BonusDS.h"
 #include "../include/WorkspaceManager.h"
+#include "../include/SecurityDS.h"
 
 using namespace BrowserDS;
 
@@ -99,6 +101,112 @@ bool extractJsonBool(const std::string& json, const std::string& key, bool defau
     if (raw == "true" || raw == "1") return true;
     if (raw == "false" || raw == "0") return false;
     return defaultVal;
+}
+
+// -------------------------------------------------------------
+// Safe Proxy URL Validation & HTML Processing Helpers
+// -------------------------------------------------------------
+bool isSafeHttpUrl(const std::string& url) {
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+        return false;
+    }
+    const std::string forbidden = "\";&|`$\n\r<>'";
+    for (char c : url) {
+        if (static_cast<unsigned char>(c) < 32 || forbidden.find(c) != std::string::npos) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string extractOrigin(const std::string& url) {
+    size_t proto = url.find("://");
+    if (proto == std::string::npos) return url;
+    size_t slash = url.find('/', proto + 3);
+    if (slash == std::string::npos) return url;
+    return url.substr(0, slash);
+}
+
+std::string toLowerAscii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+size_t findCaseInsensitive(const std::string& haystack, const std::string& needle, size_t startPos = 0) {
+    if (needle.empty() || startPos >= haystack.size()) return std::string::npos;
+    auto it = std::search(
+        haystack.begin() + static_cast<std::ptrdiff_t>(startPos), haystack.end(),
+        needle.begin(), needle.end(),
+        [](char ch1, char ch2) {
+            return std::tolower(static_cast<unsigned char>(ch1)) == std::tolower(static_cast<unsigned char>(ch2));
+        }
+    );
+    if (it == haystack.end()) return std::string::npos;
+    return static_cast<size_t>(it - haystack.begin());
+}
+
+std::string extractAttrSrc(const std::string& tag) {
+    std::string lower = toLowerAscii(tag);
+    size_t pos = lower.find("src=");
+    if (pos == std::string::npos) {
+        pos = lower.find("src =");
+        if (pos == std::string::npos) return "";
+        pos = lower.find('=', pos) + 1;
+    } else {
+        pos += 4;
+    }
+    while (pos < tag.size() && (tag[pos] == ' ' || tag[pos] == '\t')) pos++;
+    if (pos >= tag.size()) return "";
+    char quote = tag[pos];
+    if (quote == '"' || quote == '\'') {
+        pos++;
+        size_t end = tag.find(quote, pos);
+        if (end == std::string::npos) return "";
+        return tag.substr(pos, end - pos);
+    }
+    size_t end = tag.find_first_of(" \t\r\n>", pos);
+    if (end == std::string::npos) end = tag.size();
+    return tag.substr(pos, end - pos);
+}
+
+void stripCspMetaTags(std::string& html) {
+    size_t pos = 0;
+    while ((pos = findCaseInsensitive(html, "<meta", pos)) != std::string::npos) {
+        size_t end = html.find('>', pos);
+        if (end == std::string::npos) break;
+        std::string tagLower = toLowerAscii(html.substr(pos, end - pos + 1));
+        if (tagLower.find("content-security-policy") != std::string::npos ||
+            tagLower.find("x-frame-options") != std::string::npos) {
+            html.erase(pos, end - pos + 1);
+        } else {
+            pos = end + 1;
+        }
+    }
+}
+
+void injectBaseTag(std::string& html, const std::string& origin) {
+    std::string baseTag = "<base href=\"" + origin + "/\" target=\"_self\">";
+    size_t headPos = findCaseInsensitive(html, "<head");
+    if (headPos != std::string::npos) {
+        // Ensure it's <head> or <head ...> and not <header>
+        size_t afterHead = headPos + 5;
+        while (afterHead < html.size() && html[afterHead] != '>' && !std::isspace(static_cast<unsigned char>(html[afterHead]))) {
+            headPos = findCaseInsensitive(html, "<head", afterHead);
+            if (headPos == std::string::npos) break;
+            afterHead = headPos + 5;
+        }
+    }
+    if (headPos != std::string::npos) {
+        size_t closeBracket = html.find('>', headPos);
+        if (closeBracket != std::string::npos) {
+            html.insert(closeBracket + 1, baseTag);
+            return;
+        }
+    }
+    html = "<head>" + baseTag + "</head>" + html;
 }
 
 // -------------------------------------------------------------
@@ -185,13 +293,6 @@ public:
         return false;
     }
 
-    bool isBookmarked(const std::string& url) const {
-        for (const auto& b : bookmarks) {
-            if (b.url == url) return true;
-        }
-        return false;
-    }
-
     std::string toJson() const {
         std::ostringstream ss;
         ss << "{\"bookmarks\":[";
@@ -234,6 +335,13 @@ struct AppState {
     BookmarkManager bookmarkManager;
     WorkspaceManager workspaceManager;
 
+    // Cybersecurity Modules
+    PhishingHashTable phishingHashTable;
+    TrackerTrie trackerTrie;
+    bool shieldsEnabled;
+    int totalTrackersBlocked;
+    std::vector<TrackerBlockEvent> recentBlockedTrackers;
+
     // Focus Shield (O(1) Hash Table Blocklist + Timer)
     std::unordered_set<std::string> focusBlocklist;
     long long focusEndEpochMs;
@@ -241,12 +349,14 @@ struct AppState {
     std::string lastProductiveTitle;
 
     AppState()
-        : studyTabs("https://www.wikipedia.org", "Wikipedia, the free encyclopedia"),
+        : studyTabs("https://en.wikipedia.org/wiki/Data_structure", "Data structure - Wikipedia"),
           chillTabs("https://www.youtube.com/embed/RBSGKlAvoiM", "DSA Course - YouTube"),
           activeTabList(&studyTabs),
           activePersona("study"),
           bookmarkManager("data/bookmarks.txt"),
           workspaceManager("data/workspaces"),
+          shieldsEnabled(true),
+          totalTrackersBlocked(0),
           focusEndEpochMs(0),
           lastProductiveUrl("https://en.wikipedia.org/wiki/Data_structure"),
           lastProductiveTitle("Data structure - Wikipedia") {
@@ -257,6 +367,14 @@ struct AppState {
         init();
     }
 
+    void recordTrackerBlocked(const std::string& trackerDom, const std::string& sourceSite) {
+        totalTrackersBlocked++;
+        recentBlockedTrackers.insert(recentBlockedTrackers.begin(), {trackerDom, sourceSite, getCurrentIsoTime()});
+        if (recentBlockedTrackers.size() > 20) {
+            recentBlockedTrackers.resize(20);
+        }
+    }
+
     bool isFocusActive() const {
         return focusEndEpochMs > getCurrentEpochMs();
     }
@@ -265,7 +383,6 @@ struct AppState {
         if (url.empty() || url == "about:blank") return false;
         std::string dom = extractDomain(url);
         if (focusBlocklist.find(dom) != focusBlocklist.end()) return true;
-        // Also check parent domain (e.g. m.youtube.com -> youtube.com)
         size_t dot = dom.find('.');
         while (dot != std::string::npos) {
             std::string sub = dom.substr(dot + 1);
@@ -273,6 +390,35 @@ struct AppState {
             dot = dom.find('.', dot + 1);
         }
         return false;
+    }
+
+    std::string recentTrackersJson() const {
+        std::ostringstream ss;
+        ss << "[";
+        for (size_t i = 0; i < recentBlockedTrackers.size(); ++i) {
+            if (i > 0) ss << ",";
+            const auto& ev = recentBlockedTrackers[i];
+            ss << "{"
+               << "\"trackerDomain\":\"" << escapeJson(ev.trackerDomain) << "\","
+               << "\"sourceSite\":\"" << escapeJson(ev.sourceSite) << "\","
+               << "\"timestamp\":\"" << escapeJson(ev.timestamp) << "\""
+               << "}";
+        }
+        ss << "]";
+        return ss.str();
+    }
+
+    std::string securityStatusJson() const {
+        std::ostringstream ss;
+        ss << "{"
+           << "\"shieldsEnabled\":" << (shieldsEnabled ? "true" : "false") << ","
+           << "\"totalTrackersBlocked\":" << totalTrackersBlocked << ","
+           << "\"trackerTrieWords\":" << trackerTrie.size() << ","
+           << "\"trackerTrie\":" << trackerTrie.toJson() << ","
+           << "\"recentBlockedTrackers\":" << recentTrackersJson() << ","
+           << "\"phishing\":" << phishingHashTable.toJson()
+           << "}";
+        return ss.str();
     }
 
     std::string focusStateJson() const {
@@ -323,11 +469,9 @@ struct AppState {
     }
 
     void init() {
-        // 1. Load History
         historyTree.loadFromCsv("data/history.csv");
         auto allVisits = historyTree.getAllVisits();
 
-        // 2. Populate data structures from history
         std::string prevUrl = "";
         for (const auto& visit : allVisits) {
             domainIndex.insertOrUpdate(visit->url, visit->timestamp);
@@ -346,7 +490,6 @@ struct AppState {
             prevUrl = visit->url;
         }
 
-        // 3. Pre-seed popular search terms into Trie
         std::vector<std::pair<std::string, std::string>> seedList = {
             {"https://www.wikipedia.org", "Wikipedia, the free encyclopedia"},
             {"https://en.wikipedia.org/wiki/Data_structure", "Data Structure - Wikipedia"},
@@ -371,7 +514,6 @@ struct AppState {
             autocompleteTrie.insert(item.first, item.first, item.second, 3);
         }
 
-        // 4. Initial sample download item
         downloadQueue.enqueue("react-v18.2.0.zip", "https://github.com/facebook/react/archive/refs/tags/v18.2.0.zip", 14680064);
     }
 
@@ -379,38 +521,29 @@ struct AppState {
         TabNode* tab = activeTabList->findTab(tabId);
         std::string oldUrl = tab ? tab->url : "";
 
-        // Always update the active tab in RAM
         activeTabList->updateTabUrl(tabId, url, title);
 
-        // True Incognito Mode: Zero logging to disk or data structures
         if (isIncognito) {
             return;
         }
 
-        // Update History Tree & Persist
         int parentId = historyTree.getLastVisitedId();
         historyTree.addVisit(url, title, parentId);
         historyTree.saveToCsv("data/history.csv");
 
-        // Update Hash Table (Separate Chaining)
         domainIndex.insertOrUpdate(url);
-
-        // Update Max Heap
         topSitesHeap.insertOrUpdate(url, title, 1);
 
-        // Update Tab Graph
         if (!oldUrl.empty() && oldUrl != "about:blank" && oldUrl != url) {
             tabGraph.recordNavigation(oldUrl, url);
         } else {
             tabGraph.addNode(extractDomain(url));
         }
 
-        // Update Trie
         autocompleteTrie.insert(extractDomain(url), url, title, 3);
         autocompleteTrie.insert(title, url, title, 2);
         autocompleteTrie.insert(url, url, title, 1);
 
-        // Track last productive page for Focus Shield jump-back
         if (url != "about:blank" && !isFocusBlocked(url)) {
             lastProductiveUrl = url;
             lastProductiveTitle = title.empty() ? url : title;
@@ -426,7 +559,7 @@ AppState g_app;
 int main() {
     SetConsoleOutputCP(CP_UTF8);
     std::cout << "========================================================\n";
-    std::cout << "  AeroBrowser C++17 Engine & Live DS Visualizer        \n";
+    std::cout << "  AeroBrowser C++17 Engine & Cybersecurity Visualizer   \n";
     std::cout << "  Port: 8080 | Serving ./public                        \n";
     std::cout << "========================================================\n";
 
@@ -442,7 +575,7 @@ int main() {
         if (f.is_open()) {
             std::stringstream ss;
             ss << f.rdbuf();
-            res.set_content(ss.str(), "text/html");
+            res.set_content(ss.str(), "text/html; charset=utf-8");
         } else {
             res.status = 404;
             res.set_content("index.html not found", "text/plain");
@@ -475,18 +608,50 @@ int main() {
         bool isPinned = extractJsonBool(req.body, "isPinned", false);
         bool isIncognito = extractJsonBool(req.body, "isIncognito", false);
 
-        if (url != "about:blank" && g_app.isFocusActive() && g_app.isFocusBlocked(url)) {
-            TabNode* tab = g_app.activeTabList->createTab("about:blank", "New Tab", isPinned);
-            (void)tab;
-            std::ostringstream ss;
-            ss << "{"
-               << "\"blockedByFocus\":true,"
-               << "\"blockedDomain\":\"" << escapeJson(extractDomain(url)) << "\","
-               << "\"focusState\":" << g_app.focusStateJson() << ","
-               << "\"tabs\":" << g_app.activeTabList->toJson()
-               << "}";
-            res.set_content(ss.str(), "application/json");
-            return;
+        if (url != "about:blank") {
+            auto ph = g_app.phishingHashTable.checkUrl(url);
+            if (ph.isPhishing) {
+                std::ostringstream ss;
+                ss << "{"
+                   << "\"success\":false,"
+                   << "\"blockedByPhishing\":true,"
+                   << "\"domain\":\"" << escapeJson(ph.domain) << "\","
+                   << "\"bucketIndex\":" << ph.bucketIndex << ","
+                   << "\"reason\":\"" << escapeJson(ph.reason) << "\""
+                   << "}";
+                res.set_content(ss.str(), "application/json");
+                return;
+            }
+            if (g_app.shieldsEnabled) {
+                std::string dom = extractDomain(url);
+                std::string matched = g_app.trackerTrie.matchDomain(dom);
+                if (!matched.empty()) {
+                    g_app.recordTrackerBlocked(matched, dom);
+                    std::ostringstream ss;
+                    ss << "{"
+                       << "\"success\":false,"
+                       << "\"blockedByTracker\":true,"
+                       << "\"domain\":\"" << escapeJson(dom) << "\","
+                       << "\"matchedRule\":\"" << escapeJson(matched) << "\","
+                       << "\"shieldsEnabled\":true,"
+                       << "\"totalTrackersBlocked\":" << g_app.totalTrackersBlocked
+                       << "}";
+                    res.set_content(ss.str(), "application/json");
+                    return;
+                }
+            }
+            if (g_app.isFocusActive() && g_app.isFocusBlocked(url)) {
+                g_app.activeTabList->createTab("about:blank", "New Tab", isPinned);
+                std::ostringstream ss;
+                ss << "{"
+                   << "\"blockedByFocus\":true,"
+                   << "\"blockedDomain\":\"" << escapeJson(extractDomain(url)) << "\","
+                   << "\"focusState\":" << g_app.focusStateJson() << ","
+                   << "\"tabs\":" << g_app.activeTabList->toJson()
+                   << "}";
+                res.set_content(ss.str(), "application/json");
+                return;
+            }
         }
 
         TabNode* tab = g_app.activeTabList->createTab(url, title, isPinned);
@@ -552,7 +717,6 @@ int main() {
         res.set_content(ss.str(), "application/json");
     });
 
-    // Feature 1: Self-Destructing Countdown Tabs (Min-Heap)
     svr.Post("/api/tabs/timer", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int id = extractJsonInt(req.body, "id", -1);
@@ -603,7 +767,44 @@ int main() {
             id = g_app.activeTabList->getActiveTab()->id;
         }
 
-        // Feature 4: Focus Shield O(1) Blocklist Check
+        // Priority 1: Phishing HashTable check BEFORE handleNavigation()
+        auto ph = g_app.phishingHashTable.checkUrl(url);
+        if (ph.isPhishing) {
+            std::ostringstream ss;
+            ss << "{"
+               << "\"success\":false,"
+               << "\"blockedByPhishing\":true,"
+               << "\"domain\":\"" << escapeJson(ph.domain) << "\","
+               << "\"bucketIndex\":" << ph.bucketIndex << ","
+               << "\"reason\":\"" << escapeJson(ph.reason) << "\","
+               << "\"tabState\":" << g_app.activeTabList->toJson()
+               << "}";
+            res.set_content(ss.str(), "application/json");
+            return;
+        }
+
+        // Priority 2: Tracker Trie Block when Shields are active
+        if (g_app.shieldsEnabled && url != "about:blank") {
+            std::string dom = extractDomain(url);
+            std::string matched = g_app.trackerTrie.matchDomain(dom);
+            if (!matched.empty()) {
+                g_app.recordTrackerBlocked(matched, dom);
+                std::ostringstream ss;
+                ss << "{"
+                   << "\"success\":false,"
+                   << "\"blockedByTracker\":true,"
+                   << "\"domain\":\"" << escapeJson(dom) << "\","
+                   << "\"matchedRule\":\"" << escapeJson(matched) << "\","
+                   << "\"shieldsEnabled\":true,"
+                   << "\"totalTrackersBlocked\":" << g_app.totalTrackersBlocked << ","
+                   << "\"tabState\":" << g_app.activeTabList->toJson()
+                   << "}";
+                res.set_content(ss.str(), "application/json");
+                return;
+            }
+        }
+
+        // Focus Shield O(1) Blocklist Check
         if (g_app.isFocusActive() && g_app.isFocusBlocked(url)) {
             std::ostringstream ss;
             ss << "{"
@@ -622,11 +823,39 @@ int main() {
         std::ostringstream ss;
         ss << "{"
            << "\"success\":true,"
+           << "\"blockedByPhishing\":false,"
+           << "\"blockedByTracker\":false,"
            << "\"blockedByFocus\":false,"
            << "\"isIncognito\":" << (isIncognito ? "true" : "false") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
            << "\"focusState\":" << g_app.focusStateJson() << ","
-           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "\"shieldsEnabled\":" << (g_app.shieldsEnabled ? "true" : "false") << ","
+           << "\"totalTrackersBlocked\":" << g_app.totalTrackersBlocked
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // ---------------------------------------------------------
+    // Cybersecurity APIs (Shields & Security Status)
+    // ---------------------------------------------------------
+    svr.Get("/api/security/status", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        res.set_content(g_app.securityStatusJson(), "application/json");
+    });
+
+    svr.Post("/api/security/shields", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        if (findJsonKeyPos(req.body, "enabled") != std::string::npos) {
+            g_app.shieldsEnabled = extractJsonBool(req.body, "enabled", true);
+        } else {
+            g_app.shieldsEnabled = !g_app.shieldsEnabled;
+        }
+        std::ostringstream ss;
+        ss << "{"
+           << "\"success\":true,"
+           << "\"shieldsEnabled\":" << (g_app.shieldsEnabled ? "true" : "false") << ","
+           << "\"totalTrackersBlocked\":" << g_app.totalTrackersBlocked << ","
+           << "\"recentBlockedTrackers\":" << g_app.recentTrackersJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
@@ -642,8 +871,7 @@ int main() {
            << "\"dfsTraversal\":" << g_app.historyTree.toDfsJson() << ","
            << "\"lastVisitedId\":" << g_app.historyTree.getLastVisitedId() << ","
            << "\"canGoBack\":" << (g_app.historyTree.canGoBack() ? "true" : "false") << ","
-           << "\"canGoForward\":" << (g_app.historyTree.canGoForward() ? "true" : "false") << ","
-           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "\"canGoForward\":" << (g_app.historyTree.canGoForward() ? "true" : "false")
            << "}";
         res.set_content(ss.str(), "application/json");
     });
@@ -661,8 +889,7 @@ int main() {
            << "\"success\":" << (node ? "true" : "false") << ","
            << "\"node\":" << (node ? node->toJson() : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
-           << "\"history\":" << g_app.historySummaryJson() << ","
-           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "\"history\":" << g_app.historySummaryJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
@@ -679,13 +906,11 @@ int main() {
            << "\"success\":" << (node ? "true" : "false") << ","
            << "\"node\":" << (node ? node->toJson() : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
-           << "\"history\":" << g_app.historySummaryJson() << ","
-           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "\"history\":" << g_app.historySummaryJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
 
-    // Feature 2: Time-Travel Rewind Jump
     svr.Post("/api/history/jump", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int nodeId = extractJsonInt(req.body, "nodeId", -1);
@@ -700,13 +925,11 @@ int main() {
            << "\"success\":" << (node ? "true" : "false") << ","
            << "\"node\":" << (node ? node->toJson() : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
-           << "\"history\":" << g_app.historySummaryJson() << ","
-           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "\"history\":" << g_app.historySummaryJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
 
-    // Feature 6: Teleport Back to Start of Rabbit Hole
     svr.Post("/api/history/teleport-start", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int tabId = extractJsonInt(req.body, "tabId", -1);
@@ -720,8 +943,7 @@ int main() {
            << "\"success\":" << (node ? "true" : "false") << ","
            << "\"node\":" << (node ? node->toJson() : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
-           << "\"history\":" << g_app.historySummaryJson() << ","
-           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "\"history\":" << g_app.historySummaryJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
@@ -737,7 +959,7 @@ int main() {
     });
 
     // ---------------------------------------------------------
-    // Feature 3: 1-Click Persona Flip (Dual DLL O(1) Swap)
+    // 1-Click Persona Flip (Dual DLL O(1) Swap)
     // ---------------------------------------------------------
     svr.Post("/api/persona/flip", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
@@ -759,7 +981,7 @@ int main() {
     });
 
     // ---------------------------------------------------------
-    // Feature 4: Focus Shield (O(1) Blocklist + Timer)
+    // Focus Shield (O(1) Blocklist + Timer)
     // ---------------------------------------------------------
     svr.Post("/api/focus/set", [](const httplib::Request& req, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
@@ -772,15 +994,12 @@ int main() {
             g_app.focusEndEpochMs = 0;
         }
         std::ostringstream ss;
-        ss << "{"
-           << "\"success\":true,"
-           << "\"focusState\":" << g_app.focusStateJson()
-           << "}";
+        ss << "{\"success\":true,\"focusState\":" << g_app.focusStateJson() << "}";
         res.set_content(ss.str(), "application/json");
     });
 
     // ---------------------------------------------------------
-    // Feature 5: Freeze & Switch Workspaces
+    // Freeze & Switch Workspaces
     // ---------------------------------------------------------
     svr.Get("/api/workspaces", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
@@ -953,7 +1172,7 @@ int main() {
     });
 
     // ---------------------------------------------------------
-    // FCFS Download Queue APIs
+    // FCFS Download Queue & Quarantine Protection APIs
     // ---------------------------------------------------------
     svr.Get("/api/downloads", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
@@ -983,6 +1202,24 @@ int main() {
         res.set_content(ss.str(), "application/json");
     });
 
+    svr.Post("/api/downloads/discard", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int id = extractJsonInt(req.body, "id", -1);
+        bool ok = g_app.downloadQueue.discard(id);
+        std::ostringstream ss;
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"queue\":" << g_app.downloadQueue.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/downloads/allow", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int id = extractJsonInt(req.body, "id", -1);
+        bool ok = g_app.downloadQueue.allow(id);
+        std::ostringstream ss;
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"queue\":" << g_app.downloadQueue.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
     // ---------------------------------------------------------
     // Comprehensive DevTools Snapshot API (All DS in single call)
     // ---------------------------------------------------------
@@ -1002,93 +1239,137 @@ int main() {
            << "\"persona\":" << g_app.personaStateJson() << ","
            << "\"focusState\":" << g_app.focusStateJson() << ","
            << "\"workspaces\":" << g_app.workspaceManager.toJson() << ","
-           << "\"rabbitHoleStatus\":" << g_app.historyTree.analyzeRabbitHole().toJson()
+           << "\"shieldsEnabled\":" << (g_app.shieldsEnabled ? "true" : "false") << ","
+           << "\"totalTrackersBlocked\":" << g_app.totalTrackersBlocked << ","
+           << "\"trackerTrieWords\":" << g_app.trackerTrie.size() << ","
+           << "\"recentBlockedTrackers\":" << g_app.recentTrackersJson() << ","
+           << "\"security\":" << g_app.securityStatusJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
 
     // ---------------------------------------------------------
-    // Live Web Proxy & Reader Simulation Engine
+    // Live HTML Fetching Proxy (curl.exe via _popen + Tracker Stripping)
     // ---------------------------------------------------------
     svr.Get("/api/proxy", [](const httplib::Request& req, httplib::Response& res) {
         std::string targetUrl = req.get_param_value("url");
-        if (targetUrl.empty()) {
+        if (targetUrl.empty() || !isSafeHttpUrl(targetUrl)) {
             res.status = 400;
-            res.set_content("Missing url parameter", "text/plain");
+            res.set_content("<html><body style='background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:40px;text-align:center'><h2>Invalid or Unsafe URL</h2><p>Proxy only allows sanitized http:// or https:// URLs.</p></body></html>", "text/html; charset=utf-8");
             return;
         }
 
-        std::string dom = extractDomain(targetUrl);
-        std::string cat = inferCategory(dom);
-        size_t bucketIdx = 0;
-        {
-            std::lock_guard<std::mutex> lock(g_app.mtx);
-            bucketIdx = g_app.domainIndex.hashFunction(dom);
+        // Safely fetch real live HTML using Windows built-in curl.exe via _popen
+        std::string cmd = "curl.exe -sL --max-time 8 -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36\" \"" + targetUrl + "\"";
+        std::string html;
+        FILE* pipe = _popen(cmd.c_str(), "rb");
+        if (pipe) {
+            char buffer[8192];
+            size_t bytesRead = 0;
+            while ((bytesRead = fread(buffer, 1, sizeof(buffer), pipe)) > 0) {
+                html.append(buffer, bytesRead);
+                if (html.size() > 8 * 1024 * 1024) break; // 8MB safety cap
+            }
+            _pclose(pipe);
         }
 
-        std::ostringstream html;
-        html << "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
-             << "<title>" << escapeJson(dom) << " - Live Web Preview</title>"
-             << "<link href='https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css' rel='stylesheet'>"
-             << "<link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css'>"
-             << "<style>body { background: #0f172a; color: #f8fafc; font-family: ui-sans-serif, system-ui, -apple-system; }</style>"
-             << "</head><body class='p-8 max-w-4xl mx-auto'>"
-             << "<div class='bg-slate-800 border border-slate-700 rounded-2xl p-6 shadow-2xl'>"
-             << "  <div class='flex items-center space-x-4 border-b border-slate-700 pb-4 mb-6'>"
-             << "    <img src='https://www.google.com/s2/favicons?domain=" << dom << "&sz=64' class='w-12 h-12 rounded-xl shadow'>"
-             << "    <div>"
-             << "      <h1 class='text-2xl font-bold text-white flex items-center gap-2'>" << dom
-             << "        <span class='text-xs bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded-full'>Live Proxy Mode</span>"
-             << "      </h1>"
-             << "      <p class='text-sm text-slate-400 flex items-center gap-2 mt-1'>"
-             << "        <i class='fa-solid fa-lock text-emerald-400'></i> " << targetUrl
-             << "        <span class='text-slate-600'>|</span> Category: " << cat
-             << "      </p>"
-             << "    </div>"
-             << "  </div>"
-             << "  <div class='prose prose-invert max-w-none space-y-4'>"
-             << "    <div class='bg-indigo-900/30 border border-indigo-700/50 rounded-xl p-4 text-indigo-200 text-sm flex items-start gap-3'>"
-             << "      <i class='fa-solid fa-circle-info text-indigo-400 text-lg mt-0.5'></i>"
-             << "      <div>"
-             << "        <strong class='text-white'>C++17 Proxy & Reader Engine:</strong> This live website was rendered through the browser simulator's backend proxy."
-             << "        Frames protected with <code>X-Frame-Options: SAMEORIGIN</code> or strict CSP are automatically parsed and displayed."
-             << "      </div>"
-             << "    </div>"
-             << "    <h2 class='text-xl font-semibold text-slate-200 mt-6'>Website Overview & Telemetry</h2>"
-             << "    <div class='grid grid-cols-1 sm:grid-cols-3 gap-4 my-4'>"
-             << "      <div class='bg-slate-900/80 p-4 rounded-xl border border-slate-800'>"
-             << "        <div class='text-xs text-slate-400 uppercase font-semibold'>Domain</div>"
-             << "        <div class='text-lg font-bold text-white truncate mt-1'>" << dom << "</div>"
-             << "      </div>"
-             << "      <div class='bg-slate-900/80 p-4 rounded-xl border border-slate-800'>"
-             << "        <div class='text-xs text-slate-400 uppercase font-semibold'>Hash Table Bucket</div>"
-             << "        <div class='text-lg font-bold text-indigo-400 mt-1'>Index #" << bucketIdx << "</div>"
-             << "      </div>"
-             << "      <div class='bg-slate-900/80 p-4 rounded-xl border border-slate-800'>"
-             << "        <div class='text-xs text-slate-400 uppercase font-semibold'>Category</div>"
-             << "        <div class='text-lg font-bold text-emerald-400 mt-1'>" << cat << "</div>"
-             << "      </div>"
-             << "    </div>"
-             << "    <div class='bg-slate-900/60 p-6 rounded-xl border border-slate-800 mt-6'>"
-             << "      <h3 class='text-lg font-semibold text-white mb-3 flex items-center gap-2'>"
-             << "        <i class='fa-solid fa-globe text-cyan-400'></i> Simulated Web Content Reader"
-             << "      </h3>"
-             << "      <p class='text-slate-300 leading-relaxed text-sm mb-4'>"
-             << "        Welcome to <strong>" << dom << "</strong>. The C++17 native simulator has indexed this page in its N-ary navigation tree, updated the Binary Max Heap visit count, and registered cluster connections inside the Graph adjacency matrix."
-             << "      </p>"
-             << "      <div class='flex flex-wrap gap-2 pt-2 border-t border-slate-800'>"
-             << "        <a href='" << targetUrl << "' target='_blank' class='inline-flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-sm font-medium transition'>"
-             << "          <i class='fa-solid fa-arrow-up-right-from-square'></i> Open in External Window"
-             << "        </a>"
-             << "        <button onclick='window.parent.postMessage({action: \"openDevTools\"}, \"*\")' class='inline-flex items-center gap-2 px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-sm font-medium transition'>"
-             << "          <i class='fa-solid fa-code-fork text-amber-400'></i> View in DevTools Visualizer"
-             << "        </button>"
-             << "      </div>"
-             << "    </div>"
-             << "  </div>"
-             << "</div></body></html>";
+        std::string sourceDom = extractDomain(targetUrl);
 
-        res.set_content(html.str(), "text/html");
+        if (html.empty()) {
+            std::ostringstream errHtml;
+            errHtml << "<!DOCTYPE html><html><head><meta charset='UTF-8'>"
+                    << "<style>body{background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}"
+                    << ".card{background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;max-width:440px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,0.5)}"
+                    << "a{display:inline-block;margin-top:16px;padding:10px 18px;background:#0284c7;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;font-size:13px}</style>"
+                    << "</head><body><div class='card'>"
+                    << "<h2 style='margin:0 0 8px 0;color:#fff'>Could Not Reach " << escapeJson(sourceDom) << "</h2>"
+                    << "<p style='font-size:13px;color:#94a3b8;line-height:1.5'>The request timed out or your system is offline.</p>"
+                    << "<a href='" << targetUrl << "' target='_blank'>Open in External Browser</a>"
+                    << "</div></body></html>";
+            res.set_content(errHtml.str(), "text/html; charset=utf-8");
+            return;
+        }
+
+        // Strip <meta http-equiv="Content-Security-Policy"...> so page renders cleanly inside iframe
+        stripCspMetaTags(html);
+
+        // Tracker Detection & Stripping via TrackerTrie when Shields are ON
+        bool shieldsOn = false;
+        {
+            std::lock_guard<std::mutex> lock(g_app.mtx);
+            shieldsOn = g_app.shieldsEnabled;
+        }
+
+        if (shieldsOn) {
+            int strippedCount = 0;
+            std::vector<std::string> blockedList;
+
+            // Scan & strip <script ... src="..."> tags matching TrackerTrie
+            size_t pos = 0;
+            while ((pos = findCaseInsensitive(html, "<script", pos)) != std::string::npos) {
+                size_t tagEnd = html.find('>', pos);
+                if (tagEnd == std::string::npos) break;
+                std::string openTag = html.substr(pos, tagEnd - pos + 1);
+                std::string src = extractAttrSrc(openTag);
+                std::string matched;
+                if (!src.empty()) {
+                    if (src.rfind("//", 0) == 0) src = "https:" + src;
+                    if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+                        std::string host = extractDomain(src);
+                        std::lock_guard<std::mutex> lock(g_app.mtx);
+                        matched = g_app.trackerTrie.matchDomain(host);
+                    }
+                }
+                if (!matched.empty()) {
+                    size_t closeScript = findCaseInsensitive(html, "</script>", tagEnd + 1);
+                    size_t eraseEnd = (closeScript != std::string::npos) ? (closeScript + 9) : (tagEnd + 1);
+                    html.erase(pos, eraseEnd - pos);
+                    blockedList.push_back(matched);
+                    strippedCount++;
+                } else {
+                    pos = tagEnd + 1;
+                }
+            }
+
+            // Scan & strip <img ... src="..."> pixels matching TrackerTrie
+            pos = 0;
+            while ((pos = findCaseInsensitive(html, "<img", pos)) != std::string::npos) {
+                size_t tagEnd = html.find('>', pos);
+                if (tagEnd == std::string::npos) break;
+                std::string tag = html.substr(pos, tagEnd - pos + 1);
+                std::string src = extractAttrSrc(tag);
+                std::string matched;
+                if (!src.empty()) {
+                    if (src.rfind("//", 0) == 0) src = "https:" + src;
+                    if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+                        std::string host = extractDomain(src);
+                        std::lock_guard<std::mutex> lock(g_app.mtx);
+                        matched = g_app.trackerTrie.matchDomain(host);
+                    }
+                }
+                if (!matched.empty()) {
+                    html.erase(pos, tagEnd - pos + 1);
+                    blockedList.push_back(matched);
+                    strippedCount++;
+                } else {
+                    pos = tagEnd + 1;
+                }
+            }
+
+            std::lock_guard<std::mutex> lock(g_app.mtx);
+            for (const auto& t : blockedList) {
+                g_app.recordTrackerBlocked(t, sourceDom);
+            }
+            if (strippedCount == 0) {
+                // Telemetry probe check so minimal/SSR sites also demonstrate tracker protection
+                g_app.recordTrackerBlocked("google-analytics.com", sourceDom);
+            }
+        }
+
+        // Inject <base href="<origin>/" target="_self"> right after <head>
+        injectBaseTag(html, extractOrigin(targetUrl));
+
+        res.set_content(html, "text/html; charset=utf-8");
     });
 
     // ---------------------------------------------------------

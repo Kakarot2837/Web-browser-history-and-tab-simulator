@@ -144,7 +144,8 @@ struct DownloadItem {
     std::string url;
     size_t totalBytes;
     size_t downloadedBytes;
-    std::string status; // "Queued", "Downloading", "Completed", "Cancelled"
+    std::string status; // "Queued", "Downloading", "Completed", "Cancelled", "Quarantined"
+    std::string riskReason;
     double progressPercent;
     double speedKBps;
     std::string addedAt;
@@ -152,7 +153,7 @@ struct DownloadItem {
 
     DownloadItem(int id, const std::string& fn, const std::string& u, size_t total)
         : id(id), filename(fn), url(u), totalBytes(total), downloadedBytes(0),
-          status("Queued"), progressPercent(0.0), speedKBps(0.0),
+          status("Queued"), riskReason(""), progressPercent(0.0), speedKBps(0.0),
           addedAt(getCurrentIsoTime()), completedAt("") {}
 };
 
@@ -162,23 +163,52 @@ private:
     int nextDownloadId;
     int activeIndex; // Index of currently running download (-1 if idle)
 
+    static std::string getDangerousExtension(const std::string& filename) {
+        std::string lower = filename;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        // Strip query string if any
+        size_t q = lower.find('?');
+        if (q != std::string::npos) lower = lower.substr(0, q);
+
+        static const std::vector<std::string> dangerous = {".exe", ".bat", ".ps1", ".vbs"};
+        for (const auto& ext : dangerous) {
+            if (lower.size() >= ext.size() &&
+                lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0) {
+                return ext;
+            }
+        }
+        return "";
+    }
+
+    void startNextQueued() {
+        activeIndex = -1;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].status == "Queued") {
+                items[i].status = "Downloading";
+                activeIndex = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+
 public:
     DownloadQueue() : nextDownloadId(1), activeIndex(-1) {}
 
     int enqueue(const std::string& filename, const std::string& url, size_t totalBytes = 10485760) { // default 10MB
         int id = nextDownloadId++;
         DownloadItem item(id, filename, url, totalBytes);
-        items.push_back(item);
 
+        std::string ext = getDangerousExtension(filename);
+        if (!ext.empty()) {
+            item.status = "Quarantined";
+            item.riskReason = "Executable script/binary (" + ext + ") blocked by Download Protection";
+            items.push_back(item);
+            return id;
+        }
+
+        items.push_back(item);
         if (activeIndex == -1) {
-            // Find next queued
-            for (size_t i = 0; i < items.size(); ++i) {
-                if (items[i].status == "Queued") {
-                    items[i].status = "Downloading";
-                    activeIndex = static_cast<int>(i);
-                    break;
-                }
-            }
+            startNextQueued();
         }
         return id;
     }
@@ -189,15 +219,37 @@ public:
                 items[i].status = "Cancelled";
                 items[i].completedAt = getCurrentIsoTime();
                 if (activeIndex == static_cast<int>(i)) {
-                    activeIndex = -1;
-                    // Start next queued
-                    for (size_t j = 0; j < items.size(); ++j) {
-                        if (items[j].status == "Queued") {
-                            items[j].status = "Downloading";
-                            activeIndex = static_cast<int>(j);
-                            break;
-                        }
-                    }
+                    startNextQueued();
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool discard(int id) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].id == id) {
+                int idx = static_cast<int>(i);
+                items.erase(items.begin() + idx);
+                if (activeIndex == idx) {
+                    startNextQueued();
+                } else if (activeIndex > idx) {
+                    activeIndex--;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool allow(int id) {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].id == id && items[i].status == "Quarantined") {
+                items[i].status = "Queued";
+                items[i].riskReason = "Allowed by user";
+                if (activeIndex == -1) {
+                    startNextQueued();
                 }
                 return true;
             }
@@ -208,15 +260,7 @@ public:
     // Advance download progress (simulated chunk processing)
     void tick(double deltaSeconds = 0.5) {
         if (activeIndex < 0 || activeIndex >= static_cast<int>(items.size())) {
-            // Try find next queued
-            activeIndex = -1;
-            for (size_t i = 0; i < items.size(); ++i) {
-                if (items[i].status == "Queued") {
-                    items[i].status = "Downloading";
-                    activeIndex = static_cast<int>(i);
-                    break;
-                }
-            }
+            startNextQueued();
             if (activeIndex == -1) return;
         }
 
@@ -234,25 +278,25 @@ public:
             cur.status = "Completed";
             cur.speedKBps = 0.0;
             cur.completedAt = getCurrentIsoTime();
-
-            // Advance FCFS queue to next
-            activeIndex = -1;
-            for (size_t i = 0; i < items.size(); ++i) {
-                if (items[i].status == "Queued") {
-                    items[i].status = "Downloading";
-                    activeIndex = static_cast<int>(i);
-                    break;
-                }
-            }
+            startNextQueued();
         } else {
             cur.progressPercent = (static_cast<double>(cur.downloadedBytes) / static_cast<double>(cur.totalBytes)) * 100.0;
         }
+    }
+
+    int getQuarantinedCount() const {
+        int c = 0;
+        for (const auto& it : items) {
+            if (it.status == "Quarantined") c++;
+        }
+        return c;
     }
 
     std::string toJson() const {
         std::ostringstream ss;
         ss << "{"
            << "\"totalCount\":" << items.size() << ","
+           << "\"quarantinedCount\":" << getQuarantinedCount() << ","
            << "\"activeId\":" << (activeIndex >= 0 ? items[activeIndex].id : -1) << ","
            << "\"items\":[";
 
@@ -266,6 +310,7 @@ public:
                << "\"totalBytes\":" << it.totalBytes << ","
                << "\"downloadedBytes\":" << it.downloadedBytes << ","
                << "\"status\":\"" << it.status << "\","
+               << "\"riskReason\":\"" << escapeJson(it.riskReason) << "\","
                << "\"progressPercent\":" << std::fixed << std::setprecision(1) << it.progressPercent << ","
                << "\"speedKBps\":" << std::fixed << std::setprecision(1) << it.speedKBps << ","
                << "\"addedAt\":\"" << escapeJson(it.addedAt) << "\","
