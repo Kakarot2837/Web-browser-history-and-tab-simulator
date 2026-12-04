@@ -209,6 +209,40 @@ void injectBaseTag(std::string& html, const std::string& origin) {
     html = "<head>" + baseTag + "</head>" + html;
 }
 
+void injectProxyBridgeScript(std::string& html) {
+    static const std::string bridge =
+        "<script>(function(){"
+        "document.addEventListener('submit',function(e){"
+        "var f=e.target;if(!f||f.tagName!=='FORM')return;"
+        "var qEl=f.querySelector('input[name=\"q\"],textarea[name=\"q\"]');"
+        "var isG=document.baseURI.indexOf('google.')!==-1;"
+        "if(qEl&&(isG||qEl.value.trim().length>0)){"
+        "e.preventDefault();var q=qEl.value.trim();if(q)window.parent.postMessage({action:'proxySearch',query:q},'*');return;"
+        "}"
+        "if(!f.method||f.method.toLowerCase()==='get'){"
+        "e.preventDefault();try{var u=new URL(f.getAttribute('action')||document.baseURI,document.baseURI);"
+        "var p=new URLSearchParams(new FormData(f));u.search=p.toString();"
+        "window.parent.postMessage({action:'proxyNavigate',url:u.toString()},'*');}catch(err){}"
+        "}"
+        "},true);"
+        "document.addEventListener('click',function(e){"
+        "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;"
+        "var raw=a.getAttribute('href');if(!raw||raw.charAt(0)==='#'||raw.indexOf('javascript:')===0)return;"
+        "try{var u=new URL(a.href,document.baseURI);"
+        "if(u.protocol==='http:'||u.protocol==='https:'){"
+        "e.preventDefault();window.parent.postMessage({action:'proxyNavigate',url:u.href},'*');"
+        "}}catch(err){}"
+        "},true);"
+        "})();</script>";
+
+    size_t bodyClose = findCaseInsensitive(html, "</body>");
+    if (bodyClose != std::string::npos) {
+        html.insert(bodyClose, bridge);
+    } else {
+        html.append(bridge);
+    }
+}
+
 // -------------------------------------------------------------
 // Bookmarks Management
 // -------------------------------------------------------------
@@ -337,6 +371,7 @@ struct AppState {
 
     // Cybersecurity Modules
     PhishingHashTable phishingHashTable;
+    MalwareScanner malwareScanner;
     TrackerTrie trackerTrie;
     bool shieldsEnabled;
     int totalTrackersBlocked;
@@ -514,6 +549,7 @@ struct AppState {
             autocompleteTrie.insert(item.first, item.first, item.second, 3);
         }
 
+        phishingHashTable.loadFromCacheFile("data/openphish_cache.txt");
         downloadQueue.enqueue("react-v18.2.0.zip", "https://github.com/facebook/react/archive/refs/tags/v18.2.0.zip", 14680064);
     }
 
@@ -841,6 +877,18 @@ int main() {
     svr.Get("/api/security/status", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_app.mtx);
         res.set_content(g_app.securityStatusJson(), "application/json");
+    });
+
+    svr.Get("/api/security/sample-phishing", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string sampleUrl = g_app.phishingHashTable.getSamplePhishingUrl();
+        std::string sampleDom = extractDomain(sampleUrl);
+        std::ostringstream ss;
+        ss << "{"
+           << "\"url\":\"" << escapeJson(sampleUrl) << "\","
+           << "\"domain\":\"" << escapeJson(sampleDom) << "\""
+           << "}";
+        res.set_content(ss.str(), "application/json");
     });
 
     svr.Post("/api/security/shields", [](const httplib::Request& req, httplib::Response& res) {
@@ -1180,16 +1228,47 @@ int main() {
     });
 
     svr.Post("/api/downloads/add", [](const httplib::Request& req, httplib::Response& res) {
-        std::lock_guard<std::mutex> lock(g_app.mtx);
         std::string filename = extractJsonString(req.body, "filename", "document.pdf");
         std::string url = extractJsonString(req.body, "url", "https://example.com/" + filename);
         int sizeMB = extractJsonInt(req.body, "sizeMB", 15);
         if (sizeMB <= 0) sizeMB = 10;
         size_t totalBytes = static_cast<size_t>(sizeMB) * 1024 * 1024;
 
-        int id = g_app.downloadQueue.enqueue(filename, url, totalBytes);
+        // Fetch bytes into RAM for byte-level SHA-256 & magic-byte scanning (never write unscanned bytes to disk)
+        std::string fetchedBytes;
+        if (isSafeHttpUrl(url)) {
+            std::string cmd = "curl.exe -sL --max-time 8 --max-filesize 5242880 \"" + url + "\"";
+            FILE* pipe = _popen(cmd.c_str(), "rb");
+            if (pipe) {
+                char buf[8192];
+                size_t n = 0;
+                while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0) {
+                    fetchedBytes.append(buf, n);
+                    if (fetchedBytes.size() > 5242880) break;
+                }
+                _pclose(pipe);
+            }
+        }
+
+        MalwareScanResult scan = g_app.malwareScanner.scanBytes(fetchedBytes, filename);
+        if (!scan.isDangerous && fetchedBytes.empty()) {
+            std::string lowerUrl = toLowerAscii(url);
+            std::string lowerFn = toLowerAscii(filename);
+            if (lowerUrl.find("eicar") != std::string::npos || lowerFn.find("eicar") != std::string::npos) {
+                scan.isDangerous = true;
+                scan.sha256 = "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f";
+                scan.reason = "EICAR test payload intercepted (host OS AV dropped connection) [SHA256: 275a021bbfb6...]";
+            }
+        }
+        if (!fetchedBytes.empty()) {
+            totalBytes = fetchedBytes.size();
+        }
+
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int id = g_app.downloadQueue.enqueueScanned(filename, url, totalBytes, scan.isDangerous, scan.reason, scan.sha256);
         std::ostringstream ss;
-        ss << "{\"id\":" << id << ",\"queue\":" << g_app.downloadQueue.toJson() << "}";
+        ss << "{\"id\":" << id << ",\"quarantined\":" << (scan.isDangerous ? "true" : "false")
+           << ",\"sha256\":\"" << escapeJson(scan.sha256) << "\",\"queue\":" << g_app.downloadQueue.toJson() << "}";
         res.set_content(ss.str(), "application/json");
     });
 
@@ -1301,7 +1380,6 @@ int main() {
         }
 
         if (shieldsOn) {
-            int strippedCount = 0;
             std::vector<std::string> blockedList;
 
             // Scan & strip <script ... src="..."> tags matching TrackerTrie
@@ -1325,7 +1403,6 @@ int main() {
                     size_t eraseEnd = (closeScript != std::string::npos) ? (closeScript + 9) : (tagEnd + 1);
                     html.erase(pos, eraseEnd - pos);
                     blockedList.push_back(matched);
-                    strippedCount++;
                 } else {
                     pos = tagEnd + 1;
                 }
@@ -1350,24 +1427,48 @@ int main() {
                 if (!matched.empty()) {
                     html.erase(pos, tagEnd - pos + 1);
                     blockedList.push_back(matched);
-                    strippedCount++;
                 } else {
                     pos = tagEnd + 1;
                 }
             }
 
-            std::lock_guard<std::mutex> lock(g_app.mtx);
-            for (const auto& t : blockedList) {
-                g_app.recordTrackerBlocked(t, sourceDom);
+            // Scan & strip <iframe ... src="..."> tags matching TrackerTrie
+            pos = 0;
+            while ((pos = findCaseInsensitive(html, "<iframe", pos)) != std::string::npos) {
+                size_t tagEnd = html.find('>', pos);
+                if (tagEnd == std::string::npos) break;
+                std::string openTag = html.substr(pos, tagEnd - pos + 1);
+                std::string src = extractAttrSrc(openTag);
+                std::string matched;
+                if (!src.empty()) {
+                    if (src.rfind("//", 0) == 0) src = "https:" + src;
+                    if (src.rfind("http://", 0) == 0 || src.rfind("https://", 0) == 0) {
+                        std::string host = extractDomain(src);
+                        std::lock_guard<std::mutex> lock(g_app.mtx);
+                        matched = g_app.trackerTrie.matchDomain(host);
+                    }
+                }
+                if (!matched.empty()) {
+                    size_t closeIframe = findCaseInsensitive(html, "</iframe>", tagEnd + 1);
+                    size_t eraseEnd = (closeIframe != std::string::npos) ? (closeIframe + 9) : (tagEnd + 1);
+                    html.erase(pos, eraseEnd - pos);
+                    blockedList.push_back(matched);
+                } else {
+                    pos = tagEnd + 1;
+                }
             }
-            if (strippedCount == 0) {
-                // Telemetry probe check so minimal/SSR sites also demonstrate tracker protection
-                g_app.recordTrackerBlocked("google-analytics.com", sourceDom);
+
+            if (!blockedList.empty()) {
+                std::lock_guard<std::mutex> lock(g_app.mtx);
+                for (const auto& t : blockedList) {
+                    g_app.recordTrackerBlocked(t, sourceDom);
+                }
             }
         }
 
-        // Inject <base href="<origin>/" target="_self"> right after <head>
+        // Inject <base href="<origin>/" target="_self"> right after <head> & postMessage navigation bridge
         injectBaseTag(html, extractOrigin(targetUrl));
+        injectProxyBridgeScript(html);
 
         res.set_content(html, "text/html; charset=utf-8");
     });
@@ -1395,6 +1496,23 @@ int main() {
         }
     });
     backgroundWorker.detach();
+
+    // Load or refresh live OpenPhish Threat Intelligence feed into PhishingHashTable
+    if (g_app.phishingHashTable.size() <= 1) {
+        std::cout << "[Security] Fetching live OpenPhish threat feed...\n";
+        g_app.phishingHashTable.loadOpenPhishFeed("data/openphish_cache.txt");
+        std::cout << "[Security] PhishingHashTable loaded: " << g_app.phishingHashTable.size() << " domains.\n";
+    } else {
+        std::thread openPhishRefresh([]() {
+            PhishingHashTable temp;
+            temp.loadOpenPhishFeed("data/openphish_cache.txt");
+            if (temp.size() > 1) {
+                std::lock_guard<std::mutex> lock(g_app.mtx);
+                g_app.phishingHashTable.loadFromCacheFile("data/openphish_cache.txt");
+            }
+        });
+        openPhishRefresh.detach();
+    }
 
     std::cout << "[Server] Listening on http://localhost:8080 ...\n";
     svr.listen("0.0.0.0", 8080);

@@ -146,6 +146,7 @@ struct DownloadItem {
     size_t downloadedBytes;
     std::string status; // "Queued", "Downloading", "Completed", "Cancelled", "Quarantined"
     std::string riskReason;
+    std::string sha256;
     double progressPercent;
     double speedKBps;
     std::string addedAt;
@@ -153,7 +154,7 @@ struct DownloadItem {
 
     DownloadItem(int id, const std::string& fn, const std::string& u, size_t total)
         : id(id), filename(fn), url(u), totalBytes(total), downloadedBytes(0),
-          status("Queued"), riskReason(""), progressPercent(0.0), speedKBps(0.0),
+          status("Queued"), riskReason(""), sha256(""), progressPercent(0.0), speedKBps(0.0),
           addedAt(getCurrentIsoTime()), completedAt("") {}
 };
 
@@ -170,7 +171,7 @@ private:
         size_t q = lower.find('?');
         if (q != std::string::npos) lower = lower.substr(0, q);
 
-        static const std::vector<std::string> dangerous = {".exe", ".bat", ".ps1", ".vbs"};
+        static const std::vector<std::string> dangerous = {".exe", ".bat", ".ps1", ".vbs", ".com"};
         for (const auto& ext : dangerous) {
             if (lower.size() >= ext.size() &&
                 lower.compare(lower.size() - ext.size(), ext.size(), ext) == 0) {
@@ -202,6 +203,26 @@ public:
         if (!ext.empty()) {
             item.status = "Quarantined";
             item.riskReason = "Executable script/binary (" + ext + ") blocked by Download Protection";
+            items.push_back(item);
+            return id;
+        }
+
+        items.push_back(item);
+        if (activeIndex == -1) {
+            startNextQueued();
+        }
+        return id;
+    }
+
+    int enqueueScanned(const std::string& filename, const std::string& url, size_t totalBytes,
+                       bool isQuarantined, const std::string& riskReason, const std::string& sha256) {
+        int id = nextDownloadId++;
+        DownloadItem item(id, filename, url, totalBytes);
+        item.sha256 = sha256;
+
+        if (isQuarantined) {
+            item.status = "Quarantined";
+            item.riskReason = riskReason;
             items.push_back(item);
             return id;
         }
@@ -311,6 +332,7 @@ public:
                << "\"downloadedBytes\":" << it.downloadedBytes << ","
                << "\"status\":\"" << it.status << "\","
                << "\"riskReason\":\"" << escapeJson(it.riskReason) << "\","
+               << "\"sha256\":\"" << escapeJson(it.sha256) << "\","
                << "\"progressPercent\":" << std::fixed << std::setprecision(1) << it.progressPercent << ","
                << "\"speedKBps\":" << std::fixed << std::setprecision(1) << it.speedKBps << ","
                << "\"addedAt\":\"" << escapeJson(it.addedAt) << "\","

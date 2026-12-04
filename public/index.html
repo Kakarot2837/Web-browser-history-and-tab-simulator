@@ -723,7 +723,7 @@
                 <h4 class="font-bold text-rose-400 uppercase tracking-wider flex items-center gap-1.5">
                   <i class="fa-solid fa-skull-crossbones"></i> Phishing HashTable (M=101)
                 </h4>
-                <button onclick="testPhishingDemo()" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold">Test g00gle-login.com</button>
+                <button onclick="testPhishingDemo()" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold">Test Phishing</button>
               </div>
               <div id="secPhishingPanel" class="space-y-1.5 flex-1 overflow-auto font-mono"></div>
             </div>
@@ -935,6 +935,15 @@
           flipPersona();
         }
       });
+
+      window.addEventListener('message', (event) => {
+        if (!event.data || typeof event.data !== 'object') return;
+        if (event.data.action === 'proxySearch' && event.data.query) {
+          navigateTo('https://www.bing.com/search?q=' + encodeURIComponent(event.data.query), event.data.query + ' - Search');
+        } else if (event.data.action === 'proxyNavigate' && event.data.url) {
+          navigateTo(event.data.url);
+        }
+      });
     });
 
     async function loadInitialState() {
@@ -1099,16 +1108,19 @@
       }
     }
 
-    function testPhishingDemo() {
+    async function testPhishingDemo() {
       document.getElementById('shieldsPopover').classList.add('hidden');
-      navigateTo('https://g00gle-login.com', 'Google Sign In');
+      const sample = await apiRequest('/api/security/sample-phishing');
+      const targetUrl = (sample && sample.url) ? sample.url : 'https://testsafebrowsing.appspot.com/s/phishing.html';
+      const targetDom = (sample && sample.domain) ? sample.domain : 'testsafebrowsing.appspot.com';
+      const omni = document.getElementById('omniboxInput');
+      if (omni) omni.value = targetUrl;
+      navigateTo(targetUrl, targetDom);
     }
 
     async function addRiskyDownloadDemo() {
       document.getElementById('shieldsPopover').classList.add('hidden');
-      const risky = ['free_crack_installer.exe', 'system_patch.ps1', 'invoice_macro.bat', 'helper_script.vbs'];
-      const pick = risky[Math.floor(Math.random() * risky.length)];
-      await apiRequest('/api/downloads/add', 'POST', { filename: pick, url: `https://untrusted.example.com/${pick}`, sizeMB: 8 });
+      await apiRequest('/api/downloads/add', 'POST', { filename: 'eicar.com.txt', url: 'https://secure.eicar.org/eicar.com.txt', sizeMB: 1 });
       await refreshAllDataStructures();
       document.getElementById('downloadModal').classList.remove('hidden');
       if (allDataCache && allDataCache.downloads) renderDownloadQueueModal(allDataCache.downloads);
@@ -1378,6 +1390,8 @@
       hideAutocomplete();
 
       if (result && result.blockedByPhishing) {
+        const omni = document.getElementById('omniboxInput');
+        if (omni) omni.value = sanitized;
         showPhishingScreen(result.domain, result.bucketIndex, result.reason);
         refreshAllDataStructures();
         return;
