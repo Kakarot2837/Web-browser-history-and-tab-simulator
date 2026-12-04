@@ -110,7 +110,7 @@ bool isSafeHttpUrl(const std::string& url) {
     if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
         return false;
     }
-    const std::string forbidden = "\";&|`$\n\r<>'";
+    const std::string forbidden = "\";|`$\n\r<>'";
     for (char c : url) {
         if (static_cast<unsigned char>(c) < 32 || forbidden.find(c) != std::string::npos) {
             return false;
@@ -212,15 +212,44 @@ void injectBaseTag(std::string& html, const std::string& origin) {
 void injectProxyBridgeScript(std::string& html) {
     static const std::string bridge =
         "<script>(function(){"
+        "function decodeTarget(urlStr){"
+        "try{"
+        "var u=new URL(urlStr,document.baseURI);"
+        "if(u.hostname.indexOf('bing.com')!==-1&&u.pathname.indexOf('/ck/a')===0){"
+        "var enc=u.searchParams.get('u');"
+        "if(enc&&enc.indexOf('a1')===0){"
+        "var b64=enc.slice(2).replace(/-/g,'+').replace(/_/g,'/');"
+        "while(b64.length%4)b64+='=';"
+        "var dec=atob(b64);"
+        "if(dec.indexOf('http://')===0||dec.indexOf('https://')===0)return dec;"
+        "}"
+        "}"
+        "var ddg=u.searchParams.get('uddg');"
+        "if(ddg&&(ddg.indexOf('http://')===0||ddg.indexOf('https://')===0))return ddg;"
+        "return u.href;"
+        "}catch(err){return urlStr;}"
+        "}"
+        "window.open=function(url){"
+        "if(url){"
+        "var resolved=decodeTarget(url);"
+        "if(resolved.indexOf('http://')===0||resolved.indexOf('https://')===0){"
+        "window.parent.postMessage({action:'proxyNavigate',url:resolved},'*');"
+        "}"
+        "}"
+        "return null;"
+        "};"
         "document.addEventListener('submit',function(e){"
         "var f=e.target;if(!f||f.tagName!=='FORM')return;"
         "var qEl=f.querySelector('input[name=\"q\"],textarea[name=\"q\"]');"
-        "var isG=document.baseURI.indexOf('google.')!==-1;"
-        "if(qEl&&(isG||qEl.value.trim().length>0)){"
-        "e.preventDefault();var q=qEl.value.trim();if(q)window.parent.postMessage({action:'proxySearch',query:q},'*');return;"
+        "var base=(document.baseURI||'').toLowerCase();"
+        "var isSearch=(base.indexOf('google.')!==-1||base.indexOf('bing.')!==-1||base.indexOf('duckduckgo.')!==-1);"
+        "if(isSearch&&qEl){"
+        "e.preventDefault();e.stopImmediatePropagation();"
+        "var q=qEl.value.trim();if(q)window.parent.postMessage({action:'proxySearch',query:q},'*');return;"
         "}"
         "if(!f.method||f.method.toLowerCase()==='get'){"
-        "e.preventDefault();try{var u=new URL(f.getAttribute('action')||document.baseURI,document.baseURI);"
+        "e.preventDefault();e.stopImmediatePropagation();"
+        "try{var u=new URL(f.getAttribute('action')||document.baseURI,document.baseURI);"
         "var p=new URLSearchParams(new FormData(f));u.search=p.toString();"
         "window.parent.postMessage({action:'proxyNavigate',url:u.toString()},'*');}catch(err){}"
         "}"
@@ -228,10 +257,11 @@ void injectProxyBridgeScript(std::string& html) {
         "document.addEventListener('click',function(e){"
         "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;if(!a)return;"
         "var raw=a.getAttribute('href');if(!raw||raw.charAt(0)==='#'||raw.indexOf('javascript:')===0)return;"
-        "try{var u=new URL(a.href,document.baseURI);"
-        "if(u.protocol==='http:'||u.protocol==='https:'){"
-        "e.preventDefault();window.parent.postMessage({action:'proxyNavigate',url:u.href},'*');"
-        "}}catch(err){}"
+        "var resolved=decodeTarget(a.href);"
+        "if(resolved.indexOf('http://')===0||resolved.indexOf('https://')===0){"
+        "e.preventDefault();e.stopImmediatePropagation();a.removeAttribute('target');"
+        "window.parent.postMessage({action:'proxyNavigate',url:resolved},'*');"
+        "}"
         "},true);"
         "})();</script>";
 
@@ -1330,6 +1360,7 @@ int main() {
     // ---------------------------------------------------------
     // Live HTML Fetching Proxy (curl.exe via _popen + Tracker Stripping)
     // ---------------------------------------------------------
+
     svr.Get("/api/proxy", [](const httplib::Request& req, httplib::Response& res) {
         std::string targetUrl = req.get_param_value("url");
         if (targetUrl.empty() || !isSafeHttpUrl(targetUrl)) {
@@ -1337,6 +1368,46 @@ int main() {
             res.set_content("<html><body style='background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:40px;text-align:center'><h2>Invalid or Unsafe URL</h2><p>Proxy only allows sanitized http:// or https:// URLs.</p></body></html>", "text/html; charset=utf-8");
             return;
         }
+
+        std::string lowerDom = toLowerAscii(extractDomain(targetUrl));
+        if (lowerDom == "google.com" || lowerDom == "www.google.com") {
+            res.set_content(R"HTML(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Google</title>
+  <style>
+    body { margin:0; height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; background:#202124; color:#e8eaed; font-family:Arial,sans-serif; }
+    .logo { font-size:64px; font-weight:700; letter-spacing:-2px; margin-bottom:24px; }
+    .logo span:nth-child(1){color:#4285f4;} .logo span:nth-child(2){color:#ea4335;}
+    .logo span:nth-child(3){color:#fbbc05;} .logo span:nth-child(4){color:#4285f4;}
+    .logo span:nth-child(5){color:#34a853;} .logo span:nth-child(6){color:#ea4335;}
+    form { display:flex; width:min(560px, 90vw); background:#303134; border:1px solid #5f6368; border-radius:24px; padding:10px 18px; }
+    input { flex:1; background:transparent; border:none; outline:none; color:#fff; font-size:16px; }
+    button { background:#8ab4f8; color:#202124; border:none; border-radius:16px; padding:6px 16px; font-weight:600; cursor:pointer; }
+    button:hover { background:#aecbfa; }
+  </style>
+</head>
+<body>
+  <div class="logo"><span>G</span><span>o</span><span>o</span><span>g</span><span>l</span><span>e</span></div>
+  <form id="gForm">
+    <input id="gInput" type="text" placeholder="Search the web via AeroBrowser..." autofocus autocomplete="off" />
+    <button type="submit">Search</button>
+  </form>
+  <script>
+    document.getElementById('gForm').addEventListener('submit', function(e) {
+      e.preventDefault();
+      var q = document.getElementById('gInput').value.trim();
+      if (q) window.parent.postMessage({ action: 'proxySearch', query: q }, '*');
+    });
+  </script>
+</body>
+</html>
+)HTML", "text/html; charset=utf-8");
+            return;
+        }
+
 
         // Safely fetch real live HTML using Windows built-in curl.exe via _popen
         std::string cmd = "curl.exe -sL --max-time 8 -A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36\" \"" + targetUrl + "\"";
