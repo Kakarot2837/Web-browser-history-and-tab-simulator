@@ -24,6 +24,8 @@
 #include "../include/BonusDS.h"
 #include "../include/WorkspaceManager.h"
 #include "../include/SecurityDS.h"
+#include "../include/AdaptiveEngine.h"
+#include "../include/BookmarkCalendar.h"
 
 using namespace BrowserDS;
 
@@ -91,6 +93,16 @@ int extractJsonInt(const std::string& json, const std::string& key, int defaultV
     if (raw.empty()) return defaultVal;
     try {
         return std::stoi(raw);
+    } catch (...) {
+        return defaultVal;
+    }
+}
+
+long long extractJsonInt64(const std::string& json, const std::string& key, long long defaultVal = 0) {
+    std::string raw = extractJsonString(json, key, "");
+    if (raw.empty()) return defaultVal;
+    try {
+        return std::stoll(raw);
     } catch (...) {
         return defaultVal;
     }
@@ -396,8 +408,17 @@ struct AppState {
     Trie autocompleteTrie;
     DownloadQueue downloadQueue;
     TabTimerMinHeap tabTimerHeap;
+    ClipboardManager clipboardManager;
+    ReminderMinHeap reminderHeap;
     BookmarkManager bookmarkManager;
+    BookmarkCalendarManager bookmarkCalendar;
+    AdaptiveEngine adaptiveEngine;
     WorkspaceManager workspaceManager;
+
+    // Live C++ Execution Timing Telemetry (microseconds)
+    long long lastNavUs = 0;
+    long long lastSearchUs = 0;
+    long long lastSnapshotUs = 0;
 
     // Cybersecurity Modules
     PhishingHashTable phishingHashTable;
@@ -419,6 +440,7 @@ struct AppState {
           activeTabList(&studyTabs),
           activePersona("study"),
           bookmarkManager("data/bookmarks.txt"),
+          bookmarkCalendar("data/bookmarks_calendar.csv"),
           workspaceManager("data/workspaces"),
           shieldsEnabled(true),
           totalTrackersBlocked(0),
@@ -533,26 +555,47 @@ struct AppState {
         return ss.str();
     }
 
+    std::string performanceJson() const {
+        std::ostringstream ss;
+        ss << "{"
+           << "\"lastNavUs\":" << lastNavUs << ","
+           << "\"lastSearchUs\":" << lastSearchUs << ","
+           << "\"lastSnapshotUs\":" << lastSnapshotUs << ","
+           << "\"treeNodes\":" << historyTree.getArenaSize() << ","
+           << "\"maxTreeNodes\":" << MAX_TREE_NODES << ","
+           << "\"flushedTreeNodes\":" << historyTree.getFlushedCount() << ","
+           << "\"trieNodes\":" << autocompleteTrie.nodeCount() << ","
+           << "\"maxTrieNodes\":" << MAX_TRIE_NODES << ","
+           << "\"trackerTrieNodes\":" << trackerTrie.nodeCount() << ","
+           << "\"closedTabs\":" << activeTabList->getClosedCount() << ","
+           << "\"maxClosedTabs\":" << MAX_CLOSED_TABS << ","
+           << "\"maxActiveTabs\":" << MAX_ACTIVE_TABS << ","
+           << "\"ramSavedMB\":" << activeTabList->getRamSavedMB()
+           << "}";
+        return ss.str();
+    }
+
     void init() {
         historyTree.loadFromCsv("data/history.csv");
         auto allVisits = historyTree.getAllVisits();
 
         std::string prevUrl = "";
         for (const auto& visit : allVisits) {
-            domainIndex.insertOrUpdate(visit->url, visit->timestamp);
-            topSitesHeap.insertOrUpdate(visit->url, visit->title, 1, visit->timestamp);
-            autocompleteTrie.insert(visit->title, visit->url, visit->title, 2);
-            autocompleteTrie.insert(extractDomain(visit->url), visit->url, visit->title, 3);
-            autocompleteTrie.insert(visit->url, visit->url, visit->title, 1);
+            domainIndex.insertOrUpdate(visit.url, visit.timestamp);
+            topSitesHeap.insertOrUpdate(visit.url, visit.title, 1, visit.timestamp);
+            autocompleteTrie.insert(visit.title, visit.url, visit.title, 2);
+            autocompleteTrie.insert(extractDomain(visit.url), visit.url, visit.title, 3);
+            autocompleteTrie.insert(visit.url, visit.url, visit.title, 1);
 
             if (!prevUrl.empty()) {
-                tabGraph.recordNavigation(prevUrl, visit->url);
+                tabGraph.recordNavigation(prevUrl, visit.url);
             }
-            if (visit->url != "about:blank" && !isFocusBlocked(visit->url)) {
-                lastProductiveUrl = visit->url;
-                lastProductiveTitle = visit->title;
+            adaptiveEngine.recordVisit(visit.url, visit.title, prevUrl, 45.0);
+            if (visit.url != "about:blank" && !isFocusBlocked(visit.url)) {
+                lastProductiveUrl = visit.url;
+                lastProductiveTitle = visit.title;
             }
-            prevUrl = visit->url;
+            prevUrl = visit.url;
         }
 
         std::vector<std::pair<std::string, std::string>> seedList = {
@@ -584,8 +627,8 @@ struct AppState {
     }
 
     void handleNavigation(int tabId, const std::string& url, const std::string& title, bool isIncognito = false) {
-        TabNode* tab = activeTabList->findTab(tabId);
-        std::string oldUrl = tab ? tab->url : "";
+        auto tabOpt = activeTabList->getTabCopy(tabId);
+        std::string oldUrl = tabOpt ? tabOpt->url : "";
 
         activeTabList->updateTabUrl(tabId, url, title);
 
@@ -609,6 +652,7 @@ struct AppState {
         autocompleteTrie.insert(extractDomain(url), url, title, 3);
         autocompleteTrie.insert(title, url, title, 2);
         autocompleteTrie.insert(url, url, title, 1);
+        adaptiveEngine.recordVisit(url, title, oldUrl, 5.0);
 
         if (url != "about:blank" && !isFocusBlocked(url)) {
             lastProductiveUrl = url;
@@ -650,7 +694,7 @@ int main() {
 
     svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Access-Control-Allow-Origin", "*");
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         res.set_header("Access-Control-Allow-Headers", "Content-Type");
         if (req.method == "OPTIONS") {
             res.status = 204;
@@ -720,11 +764,19 @@ int main() {
             }
         }
 
-        TabNode* tab = g_app.activeTabList->createTab(url, title, isPinned);
+        int newTabId = g_app.activeTabList->createTab(url, title, isPinned);
         if (url != "about:blank") {
-            g_app.handleNavigation(tab->id, url, title, isIncognito);
+            g_app.handleNavigation(newTabId, url, title, isIncognito);
         }
         res.set_content(g_app.activeTabList->toJson(), "application/json");
+    });
+
+    svr.Post("/api/tabs/clean-duplicates", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int removed = g_app.activeTabList->cleanDuplicates();
+        std::ostringstream ss;
+        ss << "{\"success\":true,\"removedCount\":" << removed << ",\"tabState\":" << g_app.activeTabList->toJson() << "}";
+        res.set_content(ss.str(), "application/json");
     });
 
     svr.Post("/api/tabs/close", [](const httplib::Request& req, httplib::Response& res) {
@@ -788,23 +840,23 @@ int main() {
         int id = extractJsonInt(req.body, "id", -1);
         int seconds = extractJsonInt(req.body, "seconds", 0);
 
-        if (id == -1 && g_app.activeTabList->getActiveTab()) {
-            id = g_app.activeTabList->getActiveTab()->id;
+        if (id == -1) {
+            id = g_app.activeTabList->getActiveTabId();
         }
-        TabNode* tab = g_app.activeTabList->findTab(id);
-        if (!tab) {
+        auto tabOpt = g_app.activeTabList->getTabCopy(id);
+        if (!tabOpt) {
             res.status = 404;
             res.set_content("{\"success\":false,\"error\":\"Tab not found\"}", "application/json");
             return;
         }
 
         if (seconds <= 0) {
-            tab->expireEpochMs = 0;
+            g_app.activeTabList->setTabTimer(id, 0);
             g_app.tabTimerHeap.remove(id, g_app.activePersona);
         } else {
             long long expireMs = getCurrentEpochMs() + static_cast<long long>(seconds) * 1000LL;
-            tab->expireEpochMs = expireMs;
-            g_app.tabTimerHeap.pushOrUpdate(id, g_app.activePersona, tab->title, tab->url, expireMs);
+            g_app.activeTabList->setTabTimer(id, expireMs);
+            g_app.tabTimerHeap.pushOrUpdate(id, g_app.activePersona, tabOpt->title, tabOpt->url, expireMs);
         }
 
         std::ostringstream ss;
@@ -817,6 +869,7 @@ int main() {
     });
 
     svr.Post("/api/tabs/navigate", [](const httplib::Request& req, httplib::Response& res) {
+        auto t0 = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(g_app.mtx);
         int id = extractJsonInt(req.body, "id", -1);
         std::string url = extractJsonString(req.body, "url", "");
@@ -829,8 +882,8 @@ int main() {
             return;
         }
 
-        if (id == -1 && g_app.activeTabList->getActiveTab()) {
-            id = g_app.activeTabList->getActiveTab()->id;
+        if (id == -1) {
+            id = g_app.activeTabList->getActiveTabId();
         }
 
         // Priority 1: Phishing HashTable check BEFORE handleNavigation()
@@ -885,6 +938,8 @@ int main() {
         }
 
         g_app.handleNavigation(id, url, title, isIncognito);
+        auto t1 = std::chrono::steady_clock::now();
+        g_app.lastNavUs = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
 
         std::ostringstream ss;
         ss << "{"
@@ -965,7 +1020,7 @@ int main() {
         std::ostringstream ss;
         ss << "{"
            << "\"success\":" << (node ? "true" : "false") << ","
-           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"node\":" << (node ? HistoryTree::nodeSingleJson(*node) : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
            << "\"history\":" << g_app.historySummaryJson()
            << "}";
@@ -982,7 +1037,7 @@ int main() {
         std::ostringstream ss;
         ss << "{"
            << "\"success\":" << (node ? "true" : "false") << ","
-           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"node\":" << (node ? HistoryTree::nodeSingleJson(*node) : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
            << "\"history\":" << g_app.historySummaryJson()
            << "}";
@@ -1001,7 +1056,7 @@ int main() {
         std::ostringstream ss;
         ss << "{"
            << "\"success\":" << (node ? "true" : "false") << ","
-           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"node\":" << (node ? HistoryTree::nodeSingleJson(*node) : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
            << "\"history\":" << g_app.historySummaryJson()
            << "}";
@@ -1019,7 +1074,7 @@ int main() {
         std::ostringstream ss;
         ss << "{"
            << "\"success\":" << (node ? "true" : "false") << ","
-           << "\"node\":" << (node ? node->toJson() : "null") << ","
+           << "\"node\":" << (node ? HistoryTree::nodeSingleJson(*node) : "null") << ","
            << "\"tabState\":" << g_app.activeTabList->toJson() << ","
            << "\"history\":" << g_app.historySummaryJson()
            << "}";
@@ -1229,9 +1284,12 @@ int main() {
     // Trie Autocomplete APIs
     // ---------------------------------------------------------
     svr.Get("/api/autocomplete", [](const httplib::Request& req, httplib::Response& res) {
+        auto t0 = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(g_app.mtx);
         std::string q = req.get_param_value("q");
         auto suggestions = g_app.autocompleteTrie.searchPrefix(q, 7);
+        auto t1 = std::chrono::steady_clock::now();
+        g_app.lastSearchUs = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
 
         std::ostringstream ss;
         ss << "{\"query\":\"" << escapeJson(q) << "\",\"suggestions\":[";
@@ -1330,9 +1388,227 @@ int main() {
     });
 
     // ---------------------------------------------------------
+    // Adaptive Behavior & Tab Intelligence Engine APIs
+    // ---------------------------------------------------------
+    svr.Get("/api/adaptive/insights", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        auto tabs = g_app.activeTabList->exportAdaptiveInputs();
+        res.set_content(g_app.adaptiveEngine.toInsightsJson(tabs), "application/json");
+    });
+
+    svr.Post("/api/adaptive/auto-arrange", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        auto tabs = g_app.activeTabList->exportAdaptiveInputs();
+        auto orderedIds = g_app.adaptiveEngine.computeAutoArrangeOrder(tabs);
+        bool ok = g_app.activeTabList->reorderByIds(orderedIds);
+        auto arrangedTabs = g_app.activeTabList->exportAdaptiveInputs();
+        std::ostringstream ss;
+        ss << "{\"success\":" << (ok ? "true" : "false")
+           << ",\"arrangedCount\":" << orderedIds.size()
+           << ",\"tabState\":" << g_app.activeTabList->toJson()
+           << ",\"insights\":" << g_app.adaptiveEngine.toInsightsJson(arrangedTabs)
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/adaptive/restore-predicted", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string bundleId = extractJsonString(req.body, "bundleId", "");
+        auto bundleOpt = g_app.adaptiveEngine.getBundleById(bundleId);
+        if (!bundleOpt) {
+            res.status = 404;
+            res.set_content("{\"success\":false,\"error\":\"No predictive bundle available\"}", "application/json");
+            return;
+        }
+        int openedCount = 0;
+        auto existingTabs = g_app.activeTabList->exportTabs();
+        std::unordered_set<std::string> openUrls;
+        for (const auto& t : existingTabs) openUrls.insert(t.url);
+
+        int lastTabId = -1;
+        for (const auto& bt : bundleOpt->tabs) {
+            if (openUrls.find(bt.url) != openUrls.end()) continue;
+            int id = g_app.activeTabList->createTab(bt.url, bt.title, false);
+            g_app.handleNavigation(id, bt.url, bt.title, false);
+            openUrls.insert(bt.url);
+            lastTabId = id;
+            openedCount++;
+        }
+        if (openedCount == 0 && !bundleOpt->tabs.empty()) {
+            // Focus matching tab or open first bundle item if only blank tab matched
+            for (const auto& t : existingTabs) {
+                if (t.url == bundleOpt->tabs[0].url) {
+                    g_app.activeTabList->switchTab(t.id);
+                    lastTabId = t.id;
+                    break;
+                }
+            }
+        }
+        (void)lastTabId;
+        auto tabs = g_app.activeTabList->exportAdaptiveInputs();
+        std::ostringstream ss;
+        ss << "{\"success\":true,\"bundleId\":\"" << escapeJson(bundleOpt->id)
+           << "\",\"bundleTitle\":\"" << escapeJson(bundleOpt->title)
+           << "\",\"openedCount\":" << openedCount
+           << ",\"tabState\":" << g_app.activeTabList->toJson()
+           << ",\"insights\":" << g_app.adaptiveEngine.toInsightsJson(tabs)
+           << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // ---------------------------------------------------------
+    // Smart Bookmark Calendar (Min-Heap + Date Hash Map)
+    // ---------------------------------------------------------
+    svr.Get("/api/bookmarks/calendar", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string date = req.get_param_value("date");
+        std::string month = req.get_param_value("month");
+        res.set_content(g_app.bookmarkCalendar.toJson(date, month), "application/json");
+    });
+
+    svr.Post("/api/bookmarks/calendar/add", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string title = extractJsonString(req.body, "title", "");
+        std::string url = extractJsonString(req.body, "url", "https://example.com");
+        std::string category = extractJsonString(req.body, "category", "");
+        std::string dueDate = extractJsonString(req.body, "dueDate", "");
+        std::string dueTime = extractJsonString(req.body, "dueTime", "");
+        std::string note = extractJsonString(req.body, "note", "");
+        int id = g_app.bookmarkCalendar.add(title, url, category, dueDate, dueTime, note);
+        std::ostringstream ss;
+        ss << "{\"success\":true,\"id\":" << id << ",\"calendar\":" << g_app.bookmarkCalendar.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/bookmarks/calendar/toggle", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int id = extractJsonInt(req.body, "id", -1);
+        bool ok = g_app.bookmarkCalendar.toggleCompleted(id);
+        std::ostringstream ss;
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"calendar\":" << g_app.bookmarkCalendar.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Delete(R"(/api/bookmarks/calendar/(\d+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int id = -1;
+        if (req.matches.size() > 1) {
+            try { id = std::stoi(req.matches[1].str()); } catch (...) {}
+        }
+        bool ok = g_app.bookmarkCalendar.removeById(id);
+        std::ostringstream ss;
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"id\":" << id << ",\"calendar\":" << g_app.bookmarkCalendar.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Get("/api/bookmarks/reminders/due", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        res.set_content(g_app.bookmarkCalendar.dueRemindersJson(), "application/json");
+    });
+
+    // ---------------------------------------------------------
+    // Smart Universal Clipboard & Bookmark Reminders APIs
+    // ---------------------------------------------------------
+    svr.Get("/api/clipboard", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string q = req.get_param_value("q");
+        res.set_content(g_app.clipboardManager.toJson(q), "application/json");
+    });
+
+    svr.Post("/api/clipboard/add", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string content = extractJsonString(req.body, "content", "");
+        std::string type = extractJsonString(req.body, "type", "");
+        std::string sourceUrl = extractJsonString(req.body, "sourceUrl", "");
+        std::string tag = extractJsonString(req.body, "tag", "");
+        int id = g_app.clipboardManager.add(content, type, sourceUrl, tag);
+        std::ostringstream ss;
+        ss << "{\"success\":" << (id > 0 ? "true" : "false") << ",\"id\":" << id << ",\"clipboard\":" << g_app.clipboardManager.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Delete(R"(/api/clipboard/(\d+))", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int id = -1;
+        if (req.matches.size() > 1) {
+            try { id = std::stoi(req.matches[1].str()); } catch (...) {}
+        }
+        bool ok = g_app.clipboardManager.remove(id);
+        std::ostringstream ss;
+        ss << "{\"success\":" << (ok ? "true" : "false") << ",\"id\":" << id << ",\"clipboard\":" << g_app.clipboardManager.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/clipboard", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string action = extractJsonString(req.body, "action", "add");
+        if (action == "delete") {
+            int id = extractJsonInt(req.body, "id", -1);
+            bool ok = g_app.clipboardManager.remove(id);
+            std::ostringstream ss;
+            ss << "{\"success\":" << (ok ? "true" : "false") << ",\"clipboard\":" << g_app.clipboardManager.toJson() << "}";
+            res.set_content(ss.str(), "application/json");
+            return;
+        }
+        std::string content = extractJsonString(req.body, "content", "");
+        std::string type = extractJsonString(req.body, "type", "");
+        std::string sourceUrl = extractJsonString(req.body, "sourceUrl", "");
+        std::string tag = extractJsonString(req.body, "tag", "");
+        int id = g_app.clipboardManager.add(content, type, sourceUrl, tag);
+        std::ostringstream ss;
+        ss << "{\"success\":" << (id > 0 ? "true" : "false") << ",\"id\":" << id << ",\"clipboard\":" << g_app.clipboardManager.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Post("/api/history/load-cold", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        int limit = extractJsonInt(req.body, "limit", 50);
+        int loaded = g_app.historyTree.lazyReloadColdEntries("data/history.csv", limit);
+        std::ostringstream ss;
+        ss << "{\"success\":true,\"loadedCount\":" << loaded
+           << ",\"history\":" << g_app.historySummaryJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    svr.Get("/api/reminders", [](const httplib::Request&, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        res.set_content(g_app.reminderHeap.toJson(), "application/json");
+    });
+
+    svr.Post("/api/reminders", [](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(g_app.mtx);
+        std::string action = extractJsonString(req.body, "action", "add");
+        if (action == "dismiss" || action == "delete") {
+            int id = extractJsonInt(req.body, "id", -1);
+            bool ok = g_app.reminderHeap.removeById(id);
+            std::ostringstream ss;
+            ss << "{\"success\":" << (ok ? "true" : "false") << ",\"reminders\":" << g_app.reminderHeap.toJson() << "}";
+            res.set_content(ss.str(), "application/json");
+            return;
+        }
+
+        std::string url = extractJsonString(req.body, "url", "https://en.wikipedia.org/wiki/Data_structure");
+        std::string title = extractJsonString(req.body, "title", "");
+        std::string note = extractJsonString(req.body, "note", "");
+        long long dueEpochMs = extractJsonInt64(req.body, "dueEpochMs", 0);
+        int minutes = extractJsonInt(req.body, "minutes", 0);
+        int seconds = extractJsonInt(req.body, "seconds", 0);
+        if (dueEpochMs <= 0) {
+            long long offsetMs = (seconds > 0) ? (static_cast<long long>(seconds) * 1000LL)
+                                               : (static_cast<long long>(minutes > 0 ? minutes : 15) * 60000LL);
+            dueEpochMs = getCurrentEpochMs() + offsetMs;
+        }
+        int id = g_app.reminderHeap.push(url, title, note, dueEpochMs);
+        std::ostringstream ss;
+        ss << "{\"success\":true,\"id\":" << id << ",\"reminders\":" << g_app.reminderHeap.toJson() << "}";
+        res.set_content(ss.str(), "application/json");
+    });
+
+    // ---------------------------------------------------------
     // Comprehensive DevTools Snapshot API (All DS in single call)
     // ---------------------------------------------------------
     svr.Get("/api/all-ds", [](const httplib::Request&, httplib::Response& res) {
+        auto t0 = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(g_app.mtx);
         std::ostringstream ss;
         ss << "{"
@@ -1344,7 +1620,11 @@ int main() {
            << "\"trie\":" << g_app.autocompleteTrie.toJson() << ","
            << "\"downloads\":" << g_app.downloadQueue.toJson() << ","
            << "\"bookmarks\":" << g_app.bookmarkManager.toJson() << ","
+           << "\"bookmarkCalendar\":" << g_app.bookmarkCalendar.toJson() << ","
+           << "\"adaptive\":" << g_app.adaptiveEngine.toInsightsJson(g_app.activeTabList->exportAdaptiveInputs()) << ","
            << "\"timerHeap\":" << g_app.tabTimerHeap.toJson() << ","
+           << "\"clipboard\":" << g_app.clipboardManager.toJson() << ","
+           << "\"reminders\":" << g_app.reminderHeap.toJson() << ","
            << "\"persona\":" << g_app.personaStateJson() << ","
            << "\"focusState\":" << g_app.focusStateJson() << ","
            << "\"workspaces\":" << g_app.workspaceManager.toJson() << ","
@@ -1352,7 +1632,10 @@ int main() {
            << "\"totalTrackersBlocked\":" << g_app.totalTrackersBlocked << ","
            << "\"trackerTrieWords\":" << g_app.trackerTrie.size() << ","
            << "\"recentBlockedTrackers\":" << g_app.recentTrackersJson() << ","
-           << "\"security\":" << g_app.securityStatusJson()
+           << "\"security\":" << g_app.securityStatusJson() << ",";
+        auto t1 = std::chrono::steady_clock::now();
+        g_app.lastSnapshotUs = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+        ss << "\"performance\":" << g_app.performanceJson()
            << "}";
         res.set_content(ss.str(), "application/json");
     });
@@ -1553,13 +1836,19 @@ int main() {
             {
                 std::lock_guard<std::mutex> lock(g_app.mtx);
                 g_app.downloadQueue.tick(0.5);
+                g_app.bookmarkCalendar.refreshDueCache();
+
+                auto activeTab = g_app.activeTabList->getActiveTabCopy();
+                if (activeTab && activeTab->url != "about:blank") {
+                    g_app.adaptiveEngine.tickActiveTime(activeTab->url, activeTab->title, 0.5);
+                }
 
                 long long nowMs = getCurrentEpochMs();
                 while (!g_app.tabTimerHeap.empty() && g_app.tabTimerHeap.peek().expireEpochMs <= nowMs) {
                     TabTimerEntry top = g_app.tabTimerHeap.pop();
                     TabList* targetList = (top.persona == "chill") ? &g_app.chillTabs : &g_app.studyTabs;
-                    TabNode* tab = targetList->findTab(top.tabId);
-                    if (tab && tab->expireEpochMs == top.expireEpochMs) {
+                    auto tabOpt = targetList->getTabCopy(top.tabId);
+                    if (tabOpt && tabOpt->expireEpochMs == top.expireEpochMs) {
                         targetList->closeTab(top.tabId);
                     }
                 }

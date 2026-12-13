@@ -104,7 +104,7 @@ public:
 
         auto tabs = tabList.exportTabs();
         auto nodes = historyTree.getAllVisits();
-        int activeTabId = tabList.getActiveTab() ? tabList.getActiveTab()->id : -1;
+        int activeTabId = tabList.getActiveTabId();
         int lastVisitedId = historyTree.getLastVisitedId();
         std::string savedAt = getCurrentIsoTime();
 
@@ -121,9 +121,9 @@ public:
         }
 
         for (const auto& n : nodes) {
-            file << "NODE|" << n->id << "|" << n->parentId
-                 << "|" << encodeField(n->timestamp) << "|" << encodeField(n->url)
-                 << "|" << encodeField(n->title) << "\n";
+            file << "NODE|" << n.id << "|" << n.parentId
+                 << "|" << encodeField(n.timestamp) << "|" << encodeField(n.url)
+                 << "|" << encodeField(n.title) << "\n";
         }
 
         file.close();
@@ -199,16 +199,16 @@ public:
         auto allVisits = historyTree.getAllVisits();
         std::string prevUrl = "";
         for (const auto& visit : allVisits) {
-            domainIndex.insertOrUpdate(visit->url, visit->timestamp);
-            topSitesHeap.insertOrUpdate(visit->url, visit->title, 1, visit->timestamp);
-            autocompleteTrie.insert(visit->title, visit->url, visit->title, 2);
-            autocompleteTrie.insert(extractDomain(visit->url), visit->url, visit->title, 3);
-            autocompleteTrie.insert(visit->url, visit->url, visit->title, 1);
+            domainIndex.insertOrUpdate(visit.url, visit.timestamp);
+            topSitesHeap.insertOrUpdate(visit.url, visit.title, 1, visit.timestamp);
+            autocompleteTrie.insert(visit.title, visit.url, visit.title, 2);
+            autocompleteTrie.insert(extractDomain(visit.url), visit.url, visit.title, 3);
+            autocompleteTrie.insert(visit.url, visit.url, visit.title, 1);
 
             if (!prevUrl.empty()) {
-                tabGraph.recordNavigation(prevUrl, visit->url);
+                tabGraph.recordNavigation(prevUrl, visit.url);
             }
-            prevUrl = visit->url;
+            prevUrl = visit.url;
         }
 
         return true;

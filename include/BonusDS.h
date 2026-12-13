@@ -11,7 +11,7 @@
 namespace BrowserDS {
 
 // -------------------------------------------------------------
-// 1. TRIE FOR URL AUTOCOMPLETE
+// 1. ARENA TRIE FOR URL AUTOCOMPLETE (ZERO RAW POINTERS)
 // -------------------------------------------------------------
 struct AutocompleteSuggestion {
     std::string text;
@@ -20,98 +20,164 @@ struct AutocompleteSuggestion {
     int frequency;
 };
 
-class TrieNode {
-public:
+struct TrieNode {
     char character;
     bool isEndOfWord;
     int frequency;
     std::string fullUrl;
     std::string title;
-    std::unordered_map<char, std::shared_ptr<TrieNode>> children;
+    std::unordered_map<char, int32_t> children;
 
     TrieNode(char c = '\0') : character(c), isEndOfWord(false), frequency(0) {}
 };
 
 class Trie {
 private:
-    std::shared_ptr<TrieNode> root;
+    std::vector<TrieNode> arena;
     size_t totalWords;
 
-    void collectSuggestions(std::shared_ptr<TrieNode> node, const std::string& currentPrefix,
-                            std::vector<AutocompleteSuggestion>& results, size_t limit) const {
-        if (!node) return;
-        if (node->isEndOfWord) {
-            results.push_back({currentPrefix, node->fullUrl, node->title, node->frequency});
-            if (results.size() >= limit * 3) return; // Collect a pool to sort by frequency
-        }
+    bool isValidIdx(int32_t idx) const {
+        return idx >= 0 && static_cast<size_t>(idx) < arena.size();
+    }
 
-        for (auto& pair : node->children) {
-            collectSuggestions(pair.second, currentPrefix + pair.first, results, limit);
+    // Iterative DFS collection using explicit std::vector stack
+    void collectSuggestions(int32_t startIdx, const std::string& startPrefix,
+                            std::vector<AutocompleteSuggestion>& results, size_t limit) const {
+        if (!isValidIdx(startIdx)) return;
+        struct Frame { int32_t idx; std::string prefix; };
+        std::vector<Frame> stack;
+        stack.push_back({startIdx, startPrefix});
+
+        while (!stack.empty()) {
+            Frame f = std::move(stack.back());
+            stack.pop_back();
+            if (!isValidIdx(f.idx)) continue;
+
+            const auto& node = arena[f.idx];
+            if (node.isEndOfWord) {
+                results.push_back({f.prefix, node.fullUrl, node.title, node.frequency});
+                if (results.size() >= limit * 4) return;
+            }
+            for (const auto& pair : node.children) {
+                stack.push_back({pair.second, f.prefix + pair.first});
+            }
         }
     }
 
-    void dumpNodeJson(std::shared_ptr<TrieNode> node, const std::string& prefix, std::ostringstream& ss, int depth, int maxDepth = 4) const {
-        if (!node) return;
-        ss << "{"
-           << "\"char\":\"" << (node->character == '\0' ? "ROOT" : std::string(1, node->character)) << "\","
-           << "\"prefix\":\"" << escapeJson(prefix) << "\","
-           << "\"isEnd\":" << (node->isEndOfWord ? "true" : "false") << ","
-           << "\"freq\":" << node->frequency << ","
-           << "\"children\":[";
+    // Iterative JSON serializer using explicit std::vector stack
+    void dumpNodeJson(int32_t rootIdx, std::ostringstream& ss, int maxDepth = 4) const {
+        if (!isValidIdx(rootIdx)) {
+            ss << "{}";
+            return;
+        }
+        struct Frame {
+            int32_t idx;
+            std::string prefix;
+            int depth;
+            size_t childCursor;
+            bool opened;
+            std::vector<std::pair<char, int32_t>> childList;
+        };
+        std::vector<Frame> stack;
+        stack.push_back({rootIdx, "", 0, 0, false, {}});
 
-        if (depth < maxDepth) {
-            bool first = true;
-            for (auto& pair : node->children) {
-                if (!first) ss << ",";
-                first = false;
-                dumpNodeJson(pair.second, prefix + pair.first, ss, depth + 1, maxDepth);
+        while (!stack.empty()) {
+            Frame& top = stack.back();
+            if (!isValidIdx(top.idx)) {
+                stack.pop_back();
+                continue;
+            }
+            const auto& node = arena[top.idx];
+            if (!top.opened) {
+                top.opened = true;
+                if (top.depth < maxDepth) {
+                    top.childList.reserve(node.children.size());
+                    for (const auto& pair : node.children) {
+                        top.childList.push_back(pair);
+                    }
+                }
+                ss << "{"
+                   << "\"char\":\"" << (node.character == '\0' ? "ROOT" : std::string(1, node.character)) << "\","
+                   << "\"prefix\":\"" << escapeJson(top.prefix) << "\","
+                   << "\"isEnd\":" << (node.isEndOfWord ? "true" : "false") << ","
+                   << "\"freq\":" << node.frequency << ","
+                   << "\"children\":[";
+            }
+            if (top.childCursor < top.childList.size()) {
+                if (top.childCursor > 0) ss << ",";
+                auto p = top.childList[top.childCursor++];
+                std::string nextPrefix = top.prefix + p.first;
+                int nextDepth = top.depth + 1;
+                stack.push_back({p.second, std::move(nextPrefix), nextDepth, 0, false, {}});
+            } else {
+                ss << "]}";
+                stack.pop_back();
             }
         }
-        ss << "]}";
     }
 
 public:
-    Trie() : root(std::make_shared<TrieNode>()), totalWords(0) {}
+    Trie() : totalWords(0) {
+        arena.reserve(1024);
+        arena.emplace_back('\0'); // index 0 = ROOT
+    }
+
+    void clear() {
+        arena.clear();
+        arena.emplace_back('\0');
+        totalWords = 0;
+    }
 
     void insert(const std::string& text, const std::string& url = "", const std::string& title = "", int freq = 1) {
         if (text.empty()) return;
-        std::string lowerText = text;
+        std::string boundedText = boundUrl(text);
+        std::string boundedUrl = boundUrl(url.empty() ? boundedText : url);
+        std::string lowerText = boundedText;
         std::transform(lowerText.begin(), lowerText.end(), lowerText.begin(), ::tolower);
 
-        auto curr = root;
+        int32_t curr = 0;
         for (char c : lowerText) {
-            if (curr->children.find(c) == curr->children.end()) {
-                curr->children[c] = std::make_shared<TrieNode>(c);
+            if (!isValidIdx(curr)) return;
+            auto it = arena[curr].children.find(c);
+            if (it == arena[curr].children.end()) {
+                if (arena.size() >= MAX_TRIE_NODES) return; // Bounded RAM limit
+                int32_t newIdx = static_cast<int32_t>(arena.size());
+                arena.emplace_back(c);
+                arena[curr].children[c] = newIdx;
+                curr = newIdx;
+            } else {
+                curr = it->second;
             }
-            curr = curr->children[c];
         }
 
-        if (!curr->isEndOfWord) {
-            curr->isEndOfWord = true;
+        if (!isValidIdx(curr)) return;
+        if (!arena[curr].isEndOfWord) {
+            arena[curr].isEndOfWord = true;
             totalWords++;
         }
-        curr->frequency += freq;
-        curr->fullUrl = url.empty() ? text : url;
-        curr->title = title.empty() ? text : title;
+        arena[curr].frequency += freq;
+        arena[curr].fullUrl = boundedUrl;
+        arena[curr].title = title.empty() ? boundedText : title;
     }
 
     std::vector<AutocompleteSuggestion> searchPrefix(const std::string& prefix, size_t limit = 6) const {
         if (prefix.empty()) return {};
-        std::string lowerPrefix = prefix;
+        std::string lowerPrefix = boundUrl(prefix);
         std::transform(lowerPrefix.begin(), lowerPrefix.end(), lowerPrefix.begin(), ::tolower);
 
-        auto curr = root;
+        int32_t curr = 0;
         for (char c : lowerPrefix) {
-            if (curr->children.find(c) == curr->children.end()) {
-                return {}; // Prefix not found
+            if (!isValidIdx(curr)) return {};
+            auto it = arena[curr].children.find(c);
+            if (it == arena[curr].children.end()) {
+                return {};
             }
-            curr = curr->children[c];
+            curr = it->second;
         }
 
         std::vector<AutocompleteSuggestion> results;
         collectSuggestions(curr, lowerPrefix, results, limit);
 
-        // Sort by frequency descending
         std::sort(results.begin(), results.end(), [](const AutocompleteSuggestion& a, const AutocompleteSuggestion& b) {
             return a.frequency > b.frequency;
         });
@@ -123,13 +189,16 @@ public:
     }
 
     size_t size() const { return totalWords; }
+    size_t nodeCount() const { return arena.size(); }
 
     std::string toJson() const {
         std::ostringstream ss;
         ss << "{"
            << "\"totalWords\":" << totalWords << ","
+           << "\"arenaNodes\":" << arena.size() << ","
+           << "\"maxNodes\":" << MAX_TRIE_NODES << ","
            << "\"tree\":";
-        dumpNodeJson(root, "", ss, 0, 4);
+        dumpNodeJson(0, ss, 4);
         ss << "}";
         return ss.str();
     }
@@ -495,6 +564,365 @@ public:
                << "\"persona\":\"" << escapeJson(e.persona) << "\","
                << "\"title\":\"" << escapeJson(e.title) << "\","
                << "\"remainingSeconds\":" << remSec
+               << "}";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+};
+
+// -------------------------------------------------------------
+// 4. SMART UNIVERSAL CLIPBOARD (HASH MAP + PREFIX TRIE + PERSISTENT data/clipboard.txt)
+// -------------------------------------------------------------
+struct ClipboardItem {
+    int id;
+    std::string content;
+    std::string type; // "link", "code", "text"
+    std::string tag;
+    std::string sourceUrl;
+    std::string timestamp;
+};
+
+class ClipboardManager {
+private:
+    static constexpr size_t MAX_CLIPBOARD_ITEMS = 50;
+    std::vector<ClipboardItem> items;
+    std::unordered_map<int, size_t> idToIndex; // Hash Map for O(1) lookup by ID
+    Trie searchTrie;                           // Arena-backed Prefix Trie for instant snippet lookup
+    std::string filePath;
+    int nextId;
+
+    static std::string detectType(const std::string& content) {
+        if (content.rfind("http://", 0) == 0 || content.rfind("https://", 0) == 0) {
+            return "link";
+        }
+        if (content.find('{') != std::string::npos || content.find("();") != std::string::npos ||
+            content.find("#include") != std::string::npos || content.find("const ") != std::string::npos ||
+            content.find("def ") != std::string::npos || content.find("function ") != std::string::npos ||
+            content.find("std::") != std::string::npos) {
+            return "code";
+        }
+        return "text";
+    }
+
+    static std::string encodeField(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            if (c == '\\') out += "\\\\";
+            else if (c == '|') out += "\\p";
+            else if (c == '\n') out += "\\n";
+            else if (c == '\r') out += "\\r";
+            else out.push_back(c);
+        }
+        return out;
+    }
+
+    static std::string decodeField(const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\\' && i + 1 < s.size()) {
+                char n = s[i + 1];
+                if (n == '\\') { out.push_back('\\'); i++; continue; }
+                if (n == 'p') { out.push_back('|'); i++; continue; }
+                if (n == 'n') { out.push_back('\n'); i++; continue; }
+                if (n == 'r') { out.push_back('\r'); i++; continue; }
+            }
+            out.push_back(s[i]);
+        }
+        return out;
+    }
+
+    void rebuildIndices() {
+        idToIndex.clear();
+        searchTrie.clear();
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            idToIndex[it.id] = i;
+            std::string clipKey = "clipboard://" + std::to_string(it.id);
+            std::string titleLabel = it.content.substr(0, std::min<size_t>(it.content.size(), 60));
+            searchTrie.insert(it.content.substr(0, std::min<size_t>(it.content.size(), 40)), clipKey, titleLabel, 5);
+            if (!it.tag.empty()) searchTrie.insert(it.tag, clipKey, titleLabel, 4);
+            searchTrie.insert(it.type, clipKey, titleLabel, 3);
+            std::string dom = extractDomain(it.sourceUrl);
+            if (!dom.empty() && dom != "unknown") {
+                searchTrie.insert(dom, clipKey, titleLabel, 2);
+            }
+        }
+    }
+
+    void save() const {
+        std::ofstream f(filePath);
+        if (!f.is_open()) return;
+        for (const auto& it : items) {
+            f << it.id << "|"
+              << encodeField(it.type) << "|"
+              << encodeField(it.tag) << "|"
+              << encodeField(it.sourceUrl) << "|"
+              << encodeField(it.timestamp) << "|"
+              << encodeField(it.content) << "\n";
+        }
+        f.close();
+    }
+
+    void load() {
+        items.clear();
+        nextId = 1;
+        std::ifstream f(filePath);
+        if (f.is_open()) {
+            std::string line;
+            while (std::getline(f, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.empty()) continue;
+                std::vector<std::string> cols;
+                std::stringstream ss(line);
+                std::string tok;
+                while (std::getline(ss, tok, '|')) {
+                    cols.push_back(tok);
+                }
+                if (cols.size() >= 6) {
+                    try {
+                        ClipboardItem it;
+                        it.id = std::stoi(cols[0]);
+                        it.type = decodeField(cols[1]);
+                        it.tag = decodeField(cols[2]);
+                        it.sourceUrl = boundUrl(decodeField(cols[3]));
+                        it.timestamp = decodeField(cols[4]);
+                        it.content = decodeField(cols[5]);
+                        if (it.id >= nextId) nextId = it.id + 1;
+                        items.push_back(std::move(it));
+                    } catch (...) {}
+                }
+            }
+            f.close();
+        }
+        if (items.empty()) {
+            ClipboardItem a{nextId++, "https://en.wikipedia.org/wiki/Data_structure", "link", "dsa", "https://en.wikipedia.org", getCurrentIsoTime()};
+            ClipboardItem b{nextId++, "g++ -std=c++17 -Wall -Wextra src/api_connector.cpp -o backend.exe -lws2_32", "code", "build", "local://terminal", getCurrentIsoTime()};
+            items.push_back(std::move(a));
+            items.push_back(std::move(b));
+            save();
+        }
+        rebuildIndices();
+    }
+
+public:
+    ClipboardManager(const std::string& path = "data/clipboard.txt") : filePath(path), nextId(1) {
+        load();
+    }
+
+    int add(const std::string& content, const std::string& type = "", const std::string& sourceUrl = "", const std::string& tag = "") {
+        if (content.empty()) return -1;
+        std::string resolvedType = type.empty() ? detectType(content) : type;
+        std::string resolvedTag = tag.empty() ? resolvedType : tag;
+        ClipboardItem item{nextId++, content, resolvedType, resolvedTag, boundUrl(sourceUrl), getCurrentIsoTime()};
+        items.insert(items.begin(), item);
+        if (items.size() > MAX_CLIPBOARD_ITEMS) {
+            items.pop_back();
+        }
+        rebuildIndices();
+        save();
+        return item.id;
+    }
+
+    bool remove(int id) {
+        auto it = idToIndex.find(id);
+        if (it == idToIndex.end() || it->second >= items.size()) return false;
+        items.erase(items.begin() + static_cast<ptrdiff_t>(it->second));
+        rebuildIndices();
+        save();
+        return true;
+    }
+
+    std::string toJson(const std::string& query = "") const {
+        std::string lowerQ = query;
+        std::transform(lowerQ.begin(), lowerQ.end(), lowerQ.begin(), ::tolower);
+
+        std::unordered_set<int> trieMatchedIds;
+        if (!lowerQ.empty()) {
+            auto hits = searchTrie.searchPrefix(lowerQ, 20);
+            for (const auto& h : hits) {
+                if (h.url.rfind("clipboard://", 0) == 0) {
+                    try { trieMatchedIds.insert(std::stoi(h.url.substr(12))); } catch (...) {}
+                }
+            }
+        }
+
+        std::ostringstream ss;
+        ss << "{\"totalCount\":" << items.size() << ",\"trieNodes\":" << searchTrie.nodeCount() << ",\"items\":[";
+        bool first = true;
+        for (const auto& it : items) {
+            if (!lowerQ.empty()) {
+                bool trieHit = (trieMatchedIds.find(it.id) != trieMatchedIds.end());
+                if (!trieHit) {
+                    std::string c = it.content, t = it.type, tg = it.tag, s = it.sourceUrl;
+                    std::transform(c.begin(), c.end(), c.begin(), ::tolower);
+                    std::transform(t.begin(), t.end(), t.begin(), ::tolower);
+                    std::transform(tg.begin(), tg.end(), tg.begin(), ::tolower);
+                    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+                    if (c.find(lowerQ) == std::string::npos &&
+                        t.find(lowerQ) == std::string::npos &&
+                        tg.find(lowerQ) == std::string::npos &&
+                        s.find(lowerQ) == std::string::npos) {
+                        continue;
+                    }
+                }
+            }
+            if (!first) ss << ",";
+            first = false;
+            ss << "{"
+               << "\"id\":" << it.id << ","
+               << "\"content\":\"" << escapeJson(it.content) << "\","
+               << "\"type\":\"" << escapeJson(it.type) << "\","
+               << "\"tag\":\"" << escapeJson(it.tag) << "\","
+               << "\"sourceUrl\":\"" << escapeJson(it.sourceUrl) << "\","
+               << "\"timestamp\":\"" << escapeJson(it.timestamp) << "\""
+               << "}";
+        }
+        ss << "]}";
+        return ss.str();
+    }
+};
+
+// -------------------------------------------------------------
+// 5. SMART BOOKMARK REMINDERS (MIN-HEAP BY DUE TIMESTAMP)
+// -------------------------------------------------------------
+struct ReminderItem {
+    int id;
+    std::string url;
+    std::string title;
+    std::string note;
+    long long dueEpochMs;
+    std::string dueLabel;
+};
+
+class ReminderMinHeap {
+private:
+    std::vector<ReminderItem> heap;
+    int nextId;
+
+    void heapifyUp(size_t idx) {
+        while (idx > 0) {
+            size_t parent = (idx - 1) / 2;
+            if (heap[idx].dueEpochMs < heap[parent].dueEpochMs) {
+                std::swap(heap[idx], heap[parent]);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    void heapifyDown(size_t idx) {
+        size_t n = heap.size();
+        while (idx < n) {
+            size_t smallest = idx;
+            size_t left = 2 * idx + 1;
+            size_t right = 2 * idx + 2;
+            if (left < n && heap[left].dueEpochMs < heap[smallest].dueEpochMs) smallest = left;
+            if (right < n && heap[right].dueEpochMs < heap[smallest].dueEpochMs) smallest = right;
+            if (smallest != idx) {
+                std::swap(heap[idx], heap[smallest]);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+    }
+
+    static std::string formatEpochIso(long long epochMs) {
+        std::time_t tt = static_cast<std::time_t>(epochMs / 1000);
+        std::stringstream ss;
+        std::tm* tmPtr = std::localtime(&tt);
+        if (tmPtr) {
+            ss << std::put_time(tmPtr, "%Y-%m-%d %H:%M:%S");
+        }
+        return ss.str();
+    }
+
+public:
+    ReminderMinHeap() : nextId(1) {
+        // Seed one helpful sample reminder due in 30 minutes
+        long long due = getCurrentEpochMs() + 30LL * 60000LL;
+        push("https://en.wikipedia.org/wiki/Data_structure", "Review Data Structures", "Min-Heap & LRU Cache revision", due);
+    }
+
+    int push(const std::string& url, const std::string& title, const std::string& note, long long dueEpochMs) {
+        if (dueEpochMs <= 0) {
+            dueEpochMs = getCurrentEpochMs() + 15LL * 60000LL;
+        }
+        int id = nextId++;
+        std::string safeUrl = boundUrl(url);
+        std::string safeTitle = title.empty() ? safeUrl : title;
+        heap.push_back({id, safeUrl, safeTitle, note, dueEpochMs, formatEpochIso(dueEpochMs)});
+        heapifyUp(heap.size() - 1);
+        return id;
+    }
+
+    bool removeById(int id) {
+        for (size_t i = 0; i < heap.size(); ++i) {
+            if (heap[i].id == id) {
+                if (i == heap.size() - 1) {
+                    heap.pop_back();
+                } else {
+                    heap[i] = heap.back();
+                    heap.pop_back();
+                    heapifyUp(i);
+                    heapifyDown(i);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ReminderItem pop() {
+        ReminderItem top = heap[0];
+        if (heap.size() == 1) {
+            heap.pop_back();
+        } else {
+            heap[0] = heap.back();
+            heap.pop_back();
+            heapifyDown(0);
+        }
+        return top;
+    }
+
+    bool empty() const { return heap.empty(); }
+    size_t size() const { return heap.size(); }
+
+    std::string toJson() const {
+        long long nowMs = getCurrentEpochMs();
+        ReminderMinHeap copy = *this;
+        std::vector<ReminderItem> sorted;
+        sorted.reserve(heap.size());
+        int dueCount = 0;
+        while (!copy.empty()) {
+            auto r = copy.pop();
+            if (r.dueEpochMs <= nowMs) dueCount++;
+            sorted.push_back(std::move(r));
+        }
+
+        std::ostringstream ss;
+        ss << "{"
+           << "\"size\":" << heap.size() << ","
+           << "\"dueCount\":" << dueCount << ","
+           << "\"items\":[";
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            if (i > 0) ss << ",";
+            const auto& r = sorted[i];
+            bool isDue = (r.dueEpochMs <= nowMs);
+            long long diffSec = (r.dueEpochMs > nowMs) ? ((r.dueEpochMs - nowMs + 999) / 1000) : 0;
+            ss << "{"
+               << "\"id\":" << r.id << ","
+               << "\"url\":\"" << escapeJson(r.url) << "\","
+               << "\"title\":\"" << escapeJson(r.title) << "\","
+               << "\"note\":\"" << escapeJson(r.note) << "\","
+               << "\"dueEpochMs\":" << r.dueEpochMs << ","
+               << "\"dueLabel\":\"" << escapeJson(r.dueLabel) << "\","
+               << "\"isDue\":" << (isDue ? "true" : "false") << ","
+               << "\"remainingSeconds\":" << diffSec
                << "}";
         }
         ss << "]}";

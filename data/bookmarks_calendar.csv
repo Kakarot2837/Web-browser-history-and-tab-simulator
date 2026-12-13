@@ -1,0 +1,3 @@
+id,title,url,category,dueDate,dueTime,note,completed
+1,"Data Structures Revision","https://en.wikipedia.org/wiki/Data_structure","Research","2026-12-13","17:31","Review N-ary Tree & Min-Heap bounds",0
+2,"DSA Algorithms Practice","https://www.geeksforgeeks.org","Programming","2026-12-14","18:00","Solve Graph BFS & Trie problems",0

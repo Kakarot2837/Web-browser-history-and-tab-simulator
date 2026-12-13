@@ -411,12 +411,12 @@ public:
 };
 
 // -------------------------------------------------------------
-// 3. TRACKER DETECTION & BLOCKING (PREFIX TRIE)
+// 3. TRACKER DETECTION & BLOCKING (ARENA PREFIX TRIE, ZERO RAW PTRS)
 // -------------------------------------------------------------
 struct TrackerTrieNode {
     char ch;
     bool isEnd;
-    std::unordered_map<char, std::shared_ptr<TrackerTrieNode>> children;
+    std::unordered_map<char, int32_t> children;
 
     TrackerTrieNode(char c = '\0') : ch(c), isEnd(false) {}
 };
@@ -429,46 +429,90 @@ struct TrackerBlockEvent {
 
 class TrackerTrie {
 private:
-    std::shared_ptr<TrackerTrieNode> root;
+    std::vector<TrackerTrieNode> arena;
     size_t totalDomains;
     std::vector<std::string> seededDomains;
 
-    void dumpNodeJson(std::shared_ptr<TrackerTrieNode> node, std::ostringstream& ss, int depth, int maxDepth = 4) const {
-        if (!node) return;
-        ss << "{"
-           << "\"char\":\"" << (node->ch == '\0' ? "ROOT" : std::string(1, node->ch)) << "\","
-           << "\"isEnd\":" << (node->isEnd ? "true" : "false") << ","
-           << "\"children\":[";
-        if (depth < maxDepth) {
-            bool first = true;
-            for (const auto& pair : node->children) {
-                if (!first) ss << ",";
-                first = false;
-                dumpNodeJson(pair.second, ss, depth + 1, maxDepth);
+    bool isValidIdx(int32_t idx) const {
+        return idx >= 0 && static_cast<size_t>(idx) < arena.size();
+    }
+
+    // Iterative JSON serializer using explicit std::vector stack
+    void dumpNodeJson(int32_t rootIdx, std::ostringstream& ss, int maxDepth = 4) const {
+        if (!isValidIdx(rootIdx)) {
+            ss << "{}";
+            return;
+        }
+        struct Frame {
+            int32_t idx;
+            int depth;
+            size_t childCursor;
+            bool opened;
+            std::vector<int32_t> childList;
+        };
+        std::vector<Frame> stack;
+        stack.push_back({rootIdx, 0, 0, false, {}});
+
+        while (!stack.empty()) {
+            Frame& top = stack.back();
+            if (!isValidIdx(top.idx)) {
+                stack.pop_back();
+                continue;
+            }
+            const auto& node = arena[top.idx];
+            if (!top.opened) {
+                top.opened = true;
+                if (top.depth < maxDepth) {
+                    top.childList.reserve(node.children.size());
+                    for (const auto& pair : node.children) {
+                        top.childList.push_back(pair.second);
+                    }
+                }
+                ss << "{"
+                   << "\"char\":\"" << (node.ch == '\0' ? "ROOT" : std::string(1, node.ch)) << "\","
+                   << "\"isEnd\":" << (node.isEnd ? "true" : "false") << ","
+                   << "\"children\":[";
+            }
+            if (top.childCursor < top.childList.size()) {
+                if (top.childCursor > 0) ss << ",";
+                int32_t cIdx = top.childList[top.childCursor++];
+                int d = top.depth + 1;
+                stack.push_back({cIdx, d, 0, false, {}});
+            } else {
+                ss << "]}";
+                stack.pop_back();
             }
         }
-        ss << "]}";
     }
 
 public:
-    TrackerTrie() : root(std::make_shared<TrackerTrieNode>()), totalDomains(0) {
+    TrackerTrie() : totalDomains(0) {
+        arena.reserve(512);
+        arena.emplace_back('\0'); // index 0 = ROOT
         seedDefaultTrackers();
     }
 
     void insert(const std::string& domain) {
         if (domain.empty()) return;
-        std::string lower = domain;
+        std::string lower = boundUrl(domain);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
 
-        auto curr = root;
+        int32_t curr = 0;
         for (char c : lower) {
-            if (curr->children.find(c) == curr->children.end()) {
-                curr->children[c] = std::make_shared<TrackerTrieNode>(c);
+            if (!isValidIdx(curr)) return;
+            auto it = arena[curr].children.find(c);
+            if (it == arena[curr].children.end()) {
+                if (arena.size() >= MAX_TRIE_NODES) return;
+                int32_t newIdx = static_cast<int32_t>(arena.size());
+                arena.emplace_back(c);
+                arena[curr].children[c] = newIdx;
+                curr = newIdx;
+            } else {
+                curr = it->second;
             }
-            curr = curr->children[c];
         }
-        if (!curr->isEnd) {
-            curr->isEnd = true;
+        if (isValidIdx(curr) && !arena[curr].isEnd) {
+            arena[curr].isEnd = true;
             totalDomains++;
             seededDomains.push_back(lower);
         }
@@ -501,21 +545,22 @@ public:
 
     bool containsExact(const std::string& domain) const {
         if (domain.empty()) return false;
-        std::string lower = domain;
+        std::string lower = boundUrl(domain);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
 
-        auto curr = root;
+        int32_t curr = 0;
         for (char c : lower) {
-            auto it = curr->children.find(c);
-            if (it == curr->children.end()) return false;
+            if (!isValidIdx(curr)) return false;
+            auto it = arena[curr].children.find(c);
+            if (it == arena[curr].children.end()) return false;
             curr = it->second;
         }
-        return curr->isEnd;
+        return isValidIdx(curr) && arena[curr].isEnd;
     }
 
     std::string matchDomain(const std::string& host) const {
         if (host.empty()) return "";
-        std::string lower = host;
+        std::string lower = boundUrl(host);
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
         if (lower.rfind("www.", 0) == 0) lower = lower.substr(4);
 
@@ -530,19 +575,22 @@ public:
     }
 
     size_t size() const { return totalDomains; }
+    size_t nodeCount() const { return arena.size(); }
     const std::vector<std::string>& getDomains() const { return seededDomains; }
 
     std::string toJson() const {
         std::ostringstream ss;
         ss << "{"
            << "\"totalWords\":" << totalDomains << ","
+           << "\"arenaNodes\":" << arena.size() << ","
+           << "\"maxNodes\":" << MAX_TRIE_NODES << ","
            << "\"domains\":[";
         for (size_t i = 0; i < seededDomains.size(); ++i) {
             if (i > 0) ss << ",";
             ss << "\"" << escapeJson(seededDomains[i]) << "\"";
         }
         ss << "],\"tree\":";
-        dumpNodeJson(root, ss, 0, 4);
+        dumpNodeJson(0, ss, 4);
         ss << "}";
         return ss.str();
     }

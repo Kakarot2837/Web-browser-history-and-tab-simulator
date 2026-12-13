@@ -1,0 +1,2 @@
+1|link|dsa|https://en.wikipedia.org|2026-12-13 16:46:13|https://en.wikipedia.org/wiki/Data_structure
+2|code|build|local://terminal|2026-12-13 16:46:13|g++ -std=c++17 -Wall -Wextra src/api_connector.cpp -o backend.exe -lws2_32
